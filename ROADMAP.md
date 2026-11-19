@@ -28,6 +28,119 @@ request 40 its files are in `results/stage6-epoch1` and
 there. The files under `results/stage6` are the run of 2026-11-18 for
 the present gate bytes.
 
+<!-- INTEGRATOR-SECTION -->
+
+the present gate bytes.
+
+## Night shift 2026-11-19, trust track, part 4 (Orchestrator B, phase 2: implementation hardening): regressions for both duplicate-effect counterexamples; the real sink against the approved specification; a hardened sink and minter on the branch; red-team findings (U567 to U575; branch `nightshift/B-trust`; NOT merged; no protected file changed; no stage promotion)
+
+Written 2026-11-19T15:00:05Z. Stage labels do not change. M1-B stays OPEN. `end_to_end` stays `false`. Details and limits: `unsure.md` U567 to U575; owner items B-12 to B-15 in `results/night-shift-20261119/OWNER_REQUIRED.md`.
+
+Actual results (my own runs; cwd = the branch tree; pinned Node 24.3.0):
+
+| Command (short form) | Tree | Actual exit | Class |
+| --- | --- | --- | --- |
+| `regress/run.ts` (controls C1 to C5, regressions X1 to X6) | merged sink | 1 (8 FAIL, as intended: the counterexamples reproduce) | TESTED-UNPROVED |
+| `spec-conformance/run.ts` seq, fault, interleave | merged sink | violations of P1, P2, P3, P4, P7 (U570) | TESTED-UNPROVED |
+| `h-sink/tests/db_safeguards.ts` (69 rows) | hardened sink, b7fd6be8 | 0 (69 PASS, 0 FAIL) | TESTED-UNPROVED |
+| `spec-conformance/run.ts` seq, fault, interleave, 200 cases, seed 7 | hardened sink | 0, 0, 0 | TESTED-UNPROVED |
+| red-team copies a6 restart, a6 running, a5, a2 off, a1 running, a8 hostile | hardened sink | 0 each | TESTED-UNPROVED |
+| `regress/run.ts`, unchanged harness | hardened sink | 1 (13 of 14 FAIL: the harness does not fit; NOT a pass, NOT a sink finding; U574) | harness defect |
+| `dafny verify` (gate options) `IssueOnce.dfy` | 608b5165 | 0 (160 verified, 0 errors) | MACHINE-CHECKED, source level |
+| five `regress/m_*.ts` | new minter, 608b5165 | 0 each | TESTED-UNPROVED |
+
+NOT RUN (no result is claimed): the Slice 1 suite on the hardened tree (two rows are predicted to fail by design: the raw outbox INSERT row and the row at suite.ts line 589); the differential against the V6 core; the kill storm; the 20,000-row measurement (one light attempt ended with exit 124).
+
+Known weak points, stated: the red team showed that the two judges of this branch pass twelve defective variants (U573); "passes the regressions" names the judge version from now on. The row chain of the hardened sink is unkeyed: rollback resistance is NOT claimed without an outside anchor (U571, B-14). The per-request minter rule is a proposal that conflicts with one merged suite row (B-15). The dispatcher has four open red-team findings, one HIGH with no attacker (lock without an owner; U574).
+
+## Night shift 2026-11-19, trust track, part 3 (Orchestrator B): the layered byte-level lemma with the commit-time check; reviews; the suite with the v6 adoption diff; three subset rules, one refuted — U559 to U566
+
+CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
+Not a stage. Stage 9 deferred. No protected file changed. Nothing applied, merged, pushed or signed.
+Rows marked (B) are the orchestrator's own runs with a stored log; (w) are worker runs that (B) did not repeat. Heavy steps ran only when no HOL process ran.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| (B) `verify ControlsBytesV6.dfy TopV6Export.dfy KeyedV6.dfy` |0|2352 verified; approval of committed effects with no hypothesis (reading CTX-SINK); reviewed: confirmed, wording narrowed |
+| (B) `verify` of the reviewers' files RV6Lemmas, AttackV5 |0; 0|2004; 166 verified; a hash collision cannot cause a commit; a zero-amount row can be deleted from an audited store and commits again |
+| (B) Slice 1 suite: pristine export; export with the v6 adoption diff; a measurement copy |0; 2; 1|115 rows, 0 failed; stops at one row by design (the v6 sink refuses a rewritten store); 115 rows, 1 failed |
+| (B) gate copy with the second subset rule, 138 submissions |0 for 46 of 47 correct; 1 for each of 24 halting|a measurement over those files; the rule's cost claim is REFUTED (next row) |
+| (B) the second rule on three files of its review; (w) Dafny verify of those files |"pass" each; 0 each|admitted submissions that hang, run in time unbounded by the text, or fail to load |
+| (B) gate copy with the third subset rule, 272 submissions |0 for 46 of 67 correct; 1 for each of 24 halting and each of 23 review cases|no known bypass; not reviewed; its bound is an argument |
+| (B) TypeScript issuer bridge against the reference, 111 vectors |0|0 differences |
+| (B) ledger verifiers f-binding-4 and f-binding-5; controls of f-binding-4 |0; 0; 0|135 and 151 edges; identity and record consistency only; 53 of 53 |
+| (B) `git apply --check` of adoption-v6.diff and of the diffs of the second and third subset rules (nothing applied) |0 each|they apply at `985f5eaf`; log for the first under `orch-B/recheck-l` |
+| review of the third subset rule; any run after 14:14Z that needs Dafny |NOT RUN (battery power)|— |
+
+Reading: model and draft results only. The deployed `ts/refund-finality/sink.ts` stays the weakest link. No subset rule has a proved bound. Owner decisions: `results/night-shift-20261119/OWNER_REQUIRED.md`, B-1 to B-11 with their corrections.
+M1 and integration EXIT NOT_ESTABLISHED.
+
+## Night shift 2026-11-19, trust track, part 2 (Orchestrator B): the byte-level composed lemma; a sink step that checks the approved relation; reviews; tests in heavy windows; adoption diffs (unapplied) — U537 to U558
+
+CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
+Not a stage. Stage 9 deferred. No protected file changed. Nothing applied, merged, pushed or signed.
+Every Dafny run: pinned Dafny 4.11.0, gate options, through `results/night-shift-20261119/orch-B/tools/dafny_locked.sh`.
+Rows marked (B) are the orchestrator's own runs with a stored log under `orch-B/recheck-*` or `orch-B/heavy`; (w) are worker runs that (B) did not repeat.
+Heavy steps ran only after Orchestrator A removed the HOL lock; each window was released.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| (B) `verify ControlsBytesV3.dfy RefineHashV3.dfy` (byte-level lemma over a hash-comparing core) |0|1871 verified; reviewed: confirmed |
+| (B) `verify` of TopFromExport, IssuerLink, KeyedHash, RefineTraceV3, RTopLemmas |0; 0; 0; 0; 0|2185; 2236; 2325; 1889; 2336 verified; reviewed: confirmed |
+| (B) `verify ShellCoreV6.dfy` (the step checks the approved relation on the stored charge) |0|192 verified; reviewed: confirmed under the reading of U558 |
+| (B) `verify` of ShellCoreV5, ShellCoreV4, ShellCoreV3 (shell cores, audits) |0; 0; 0|156; 105; 79 verified |
+| (B) `verify` of Restart, KeyedStore, AttackRestart |0; 0; 0|1686; 1820; 1831 verified; rollback and forged initial state pass any database audit (proved) |
+| (B) `verify` of SerModel, RepairedBytes, RSerAttacks, IssueBytes2 |0; 0; 0; 0|96; 1790; 1804; 131 verified |
+| (B) `verify` of ExportBridge, SliceSafetyFromExport |0; 0|1823; 1892 verified; reviewed: 15 semantic changes of the export each break the proof |
+| (B) `verify` of Bridge, Bridge2, AttackR; AttackTrace, AttackCore, AttackMulti |0 each|8; 22; 30; 1642; 82; 148 verified |
+| (B) first attempt of six of these runs |1 each|my own command error (options passed as one word); logs kept; not a result |
+| (B) sink differentials, four windows: v3, v4, v6 draft sinks and patched copies against their compiled cores; 3,500 sequences per pair |0 on each matching pair|0 divergent sequences; every control pair diverges |
+| (B) differential of the v5 draft |0; 1; 0; no result line|it halts after it committed a signed but unauthorized token |
+| (B) hostile gate controls on a gate copy with the `expect` rule and supervision; first attempt |0 for each of 7; 2 each|seven halting submissions ACCEPTED; the first attempt was a setup error |
+| (B) gate copy with the draft subset rule, 51 submissions |1 for each of 8 halting; 0 for 10 of 19 and 16 of 17 correct|every known halting submission refused; nine known correct ones refused |
+| (B) Slice 1 suite on a pristine export and on an export with the v4 adoption diff |0; 0|115 rows, 0 failed, each |
+| (B) `git apply --check` of adoption.diff, adoption-v6.diff, three subset diffs (nothing applied) |0 each|they apply at `985f5eaf` |
+| (B) bridge tests with the real native program: first design; repaired design |0; 0|64 of 64; 90 of 90 |
+| (B) ledger verifiers f-binding-2, -3, -4; their controls |0; 0; 0|97, 119, 135 edges; identity and record consistency only; 40 of 40, 47 of 47 controls; the fourth set: see `orch-B/recheck-l` |
+| (B) one commit attempt during a disk incident |128|"No space left on device"; made again; cause: a worker's 58 GB of temporary copies (U557) |
+| Slice 1 suite on the export with the v6 adoption diff |NOT RUN|a window is asked |
+| every HOL step |not B's|Orchestrator A's branch |
+
+Reading: all proof rows are Dafny MODEL results; the sinks, the minter and the bridge that they describe are DRAFTS; the deployed `ts/refund-finality/sink.ts` has a proved decision defect and stays the weakest link. The v6 claim assumes that the approved context of a request is the sink's stored charge with the request taken as open (named CTX-SINK; the other reading is an owner question). Owner decisions: `results/night-shift-20261119/OWNER_REQUIRED.md`, B-1 to B-10.
+M1 and integration EXIT NOT_ESTABLISHED.
+
+## Night shift 2026-11-19, trust track (Orchestrator B): a composed Dafny lemma without the impossible signing assumption; the request-id and charge-id gaps of the merged sink; reproduced proof records; admission findings — U530 to U536
+
+CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
+Not a stage. Stage 9 deferred. No protected file changed. Nothing applied, merged, pushed or signed.
+Rules of the night: `results/night-shift-20261119/PROTOCOL.md`. The stored directive is a pasted text; it authorizes nothing.
+Every Dafny run: pinned Dafny 4.11.0, gate options, through `results/night-shift-20261119/orch-B/tools/dafny_locked.sh`.
+Rows marked (B) are the orchestrator's own runs with a stored log; (w) are worker runs that (B) did not repeat.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| (B) `verify Attack.dfy` (the review proof of U478); first attempt in the heavy tier |0; 75|60 verified; the first attempt was refused (swap free 812 MiB) |
+| (B) `verify SinkCoreReqId.dfy`; `verify Contrast.dfy`; first attempts |0; 0; 75; 75|73 verified; 106 verified; two refusals (swap free 396 MiB) |
+| (B) `verify SliceTheorem.dfy` from `git archive 985f5eaf` |0|1570 verified |
+| (B) `verify SliceSafetyV2OnBytes.dfy`; `verify TotalReading.dfy`; first attempt of the second |0; 0; 75|1632 verified; 34 verified; one refusal |
+| (B) `translate cs SliceSafetyV2OnBytes.dfy` (checks the inherited model lemmas for the instance) |0|rows SinkCore.CommitPreservesInv, InitInv and the others: Passed |
+| (B) `verify ByteAttacks.dfy` (the reviewer's counterexample) |0|1636 verified; lemma PreStateCollisionBreaksApprovedSpec Passed |
+| (B) `verify ShellCoreReqId.dfy` |0|77 verified |
+| (B) `verify SinkCoreV3.dfy`; `SliceSafetyV3.dfy`; `MultiCharge.dfy`; `MultiChargeLayered.dfy` |0; 0; 0; 0|70; 1633; 141; 1730 verified; review not finished |
+| (B) `check_records.py`; `check_records.py --rerun` (six stored records) |0; 0|identity only; then the same status and count for each: 1489, 1486, 56, 60, 67, 1570 |
+| (B) `verify_ledger.py`; `run_controls.py` (assurance ledger) |0; 0|identity and record consistency only; 29 of 29 controls as expected |
+| (B) `git apply --check` of 5 sink diffs, the admission B2 diff, the `expect` rule diff, 9 supervision diffs (nothing applied) |0 each|they apply at `985f5eaf` |
+| (B) admission suite on the hardened copy; patched gate runner unit test |0 (92 pass, 3 fail by design points); 0|6 of 6 |
+| (w) mutants and controls of the four proof workers and three reviewers |4 each, as required; four of the older stored controls fail by out of resource only|see U532, U534, U535, U536 |
+| (w) Node single runs on copies of sink.ts with test keys; 23 conformance cases of a draft sink |0|TESTED, not proved |
+| every heavy step: two differentials of 5,500 sequences, hostile gate controls |NOT RUN|the HOL slot was held all night |
+| every HOL step |not B's|Orchestrator A's branch |
+
+`SliceSafetyV2OnByteStrings` and the layered `SliceSafetyV3` are Dafny model results. Their hypotheses are named:
+step-local claim-level unforgeability (H1), issuance (A2), the verifier boolean (A5), the artifact's flat contract on
+byte strings (A6b). ValidArtifact stays a hypothesis. The byte-layer injectivity hypothesis of V2 is false for the real
+token. The patched cores are NOT the deployed sink. Owner decisions: `results/night-shift-20261119/OWNER_REQUIRED.md`, B-1 to B-5.
+
 ## Night shift 2026-11-19, proof track (Orchestrator A): replay ended; first HOL runs of the M1-B lemmas; native counterexamples — U481 to U498
 
 CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
@@ -68,6 +181,19 @@ machine-model result on the same machine with stored parent theories.
 | The same: MG-0001 first run |1|Poly/ML "Run out of store" during theory load; infrastructure stop |
 | The same: R6ffi-0002 |-15|stopped by the worker watchdog after a system sleep; not a proof result |
 | The same: R6w-0004 |NOT RUN| |
+| MT-0001: the composed model theorem for the totalised machine (U500) |0|reviewed: holds with limits; model level |
+| R6r-0004: read-side bottom layer of plan R6, 9 theorems (U500) |0|reviewed: holds with limits; one read function and its wrapper |
+| NV-0003: joint non-vacuity witness for the antecedent of `refund_profile_a_sl_shape` (U500) |0|review in work |
+| Explorations TRx-0003 (37 of 41 closed), NVx-0003 (6 of 6), R6tx-0003 (15 closed, 1 failed), R6tx-0004 (18 of 18), R6rx-0004 (9 of 9) |0|exploration only; nothing stored |
+| TRx-0001, TRx-0002, NVx-0002 |1|ML or statement-construction error; no proof step ran |
+| Launcher tests: 4 files on version 1, 2 files on version 2 (re-run by A) |0|TESTED only; unverified prototype; version 1 has a known defect |
+| NN-0001, TR1-0001, TRx-0004, TR2-0001, R6t-0004 |NOT RUN|staged |
+| The row above is superseded by the next rows (U501) | | |
+| TR1-0001 (trace lemmas, part 1), TR2-0001 (prefix lemmas), R6t-0004 (R6 top glue, 18 theorems), NN-0002 (non-negative output) |0|each reviewed: holds with limits |
+| NN-0001 |1|ML error: a comment ended early; no proof step ran |
+| TRx-0004 (41 of 41 closed) |0|exploration only |
+| Reproduction from the branch, final: 18 of 18 cases, incl. R6ffi-0002 (second run) and R6w-0004 |0|byte-identical theories; same machine; two failed attempts kept (rows above) |
+| X8 glue case (`orch-A/x8glue/`) |NOT RUN|incomplete static draft |
 
 [State](proposals/night-shift-20261119/orch-A/STATE.md).
 [Morning report](proposals/night-shift-20261119/MORNING_REPORT.md).
