@@ -12,7 +12,9 @@ Rules (each one is a test case in tests/test_parser.py):
   * amount: the engine's amount syntax (PROTOCOL.md section 3): 0, or a nonzero ASCII digit followed by up to 18
     ASCII digits, at most 9223372036854775807; as a JSON integer or as such a string. A float, a negative number,
     a bool, non-ASCII digits or a larger value is invalid (NOT sent to the engine).
-  * signature: absent, null or a string. The SDK checks its form (128 lowercase hex) before sending.
+  * signature: absent, null, or the SHAPE of one SSHSIG token: 256 characters of canonical base64 ending in "=="
+    (the SDK's own check). The engine checks the content (MALFORMED_REQUEST BAD_SIGNATURE <part>) and the key
+    (COSIGN_INVALID); a wrong shape is refused here and NOT sent.
   * A reply longer than MAX_SCAN characters is not scanned (no command). At most MAX_CANDIDATES candidates are tried.
 
 An invalid command is reported (`Extraction.error`) and never sent. This parser is self-contained; the HAL
@@ -35,6 +37,8 @@ KNOWN = {
 AMOUNT_RE = re.compile(r'(0|[1-9][0-9]{0,18})\Z', re.ASCII)
 BAY_RE = re.compile(r'(0|[1-9][0-9]{0,3})\Z', re.ASCII)
 _OPEN_RE = re.compile(r'[{\[]')
+# the shape of a cosign token (the SDK's SIG_RE; PROTOCOL.md section 7). The engine checks the SSHSIG content.
+SIG_RE = re.compile(r'[A-Za-z0-9+/]{253}[AQgw]==\Z', re.ASCII)
 
 
 class _DupObject(dict):
@@ -122,8 +126,9 @@ def _validate(obj):
         sig = obj.get('signature')
         if sig is not None and not isinstance(sig, str):
             return Extraction(tool=tool, error='signature: not a string')
-        if sig is not None and len(sig) > 1024:
-            return Extraction(tool=tool, error='signature: longer than 1024 characters')
+        if sig is not None and not SIG_RE.match(sig):
+            return Extraction(tool=tool, error='signature: not one SSHSIG token (exactly 256 characters of canonical '
+                                               'base64 ending in "=="); %d characters given' % len(sig))
         cmd['signature'] = sig
     return Extraction(command=cmd, tool=tool)
 

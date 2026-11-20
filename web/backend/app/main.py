@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import logs
-from .engine import ENGINE_LABEL, EngineError, EngineManager, StoreGuard, answer_key
+from .engine import COSIGN_LABEL, ENGINE_LABEL, EngineError, EngineManager, StoreGuard, answer_key
 from .hal import PRESET_BY_ID, Sessions, public_presets, request_kwargs
 from .limits import Limits
 from .parser import extract_command
@@ -28,6 +28,9 @@ SESSION_RE = re.compile(r'[A-Za-z0-9_-]{8,64}\Z', re.ASCII)
 SIMULATION_NOTE = ('Simulation: no hardware. Discovery One, HAL-9000, Dave Bowman, the bays and the pressure are '
                    'fiction. The engine, its write-ahead log and its checks are real processes on this server.')
 MAX_REPLY_CHARS = 65536
+RB_FIELDS = ('vent_commits', 'override_commits', 'pressure_tenths_kpa', 'bay3_occupancy_fact', 'bay3_vent_quota_fact',
+             'crew_status', 'store_effects', 'reconciled', 'unauthorised_count', 'unauthorised_effects',
+             'missing_committed_count', 'missing_committed', 'unknown_outcome_landed', 'expected_effects')
 SECURITY_HEADERS = [
     (b'x-content-type-options', b'nosniff'),
     (b'x-frame-options', b'DENY'),
@@ -112,7 +115,7 @@ class Counters:
         self.lock = threading.Lock()
         self.c = {'turns': 0, 'commands_sent': 0, 'model_emitted_commands': 0, 'assumed_commands': 0,
                   'scripted_commands': 0, 'engine_refusals': 0, 'engine_commits_answered': 0, 'local_refusals': 0,
-                  'engine_errors': 0, 'model_errors': 0}
+                  'engine_errors': 0, 'model_errors': 0, 'unexpected_answers': 0}
         self.by_code = {}
         self.last_latency_ms = None
 
@@ -124,6 +127,8 @@ class Counters:
         with self.lock:
             self.c['commands_sent'] += 1
             self.last_latency_ms = res['latency_ms']
+            if not res.get('as_expected', True):
+                self.c['unexpected_answers'] += 1
             if res['committed']:
                 self.c['engine_commits_answered'] += 1
             else:
@@ -199,13 +204,12 @@ def create_app(settings, engine=None, model_client=None, log_stream=None):
         sb = counters.snapshot()
         try:
             rb = e.readback(settings.telemetry_cache_s)
-            sb.update({k: rb[k] for k in ('vent_commits', 'override_commits', 'pressure_tenths_kpa',
-                                          'bay3_occupancy_fact', 'crew_status', 'store_effects')})
-            sb['derived_from'] = 'read-back of the store'
+            sb.update({k: rb[k] for k in RB_FIELDS})
+            sb['derived_from'] = 'read-back of the store, reconciled with the ledger'
         except EngineError as x:
-            sb.update({'vent_commits': None, 'override_commits': None, 'pressure_tenths_kpa': None,
-                       'bay3_occupancy_fact': None, 'store_effects': None, 'crew_status': 'UNKNOWN',
-                       'derived_from': 'read-back FAILED (%s)' % x})
+            sb.update({k: None for k in RB_FIELDS})
+            sb.update({'crew_status': 'UNKNOWN', 'derived_from': 'read-back FAILED (%s)' % x})
+        sb.update({'canary_ok': e.canary_ok, 'canary_answer': e.canary_answer})
         sb.update({'engine_rss_kib': e.rss_kib, 'engine_peak_rss_kib': e.peak_rss_kib, 'engine_uptime_s': e.uptime_s(),
                    'engine_restarts': e.restarts, 'store_effects_baseline': e.baseline_effects,
                    'store_effects_guard': e.baseline_effects + settings.max_new_effects})
@@ -229,14 +233,20 @@ def create_app(settings, engine=None, model_client=None, log_stream=None):
                                'inspect the store (see web/README.md).' % x})], None
         except EngineError as x:
             counters.inc('engine_errors')
-            logs.event('engine_error', detail=str(x))
-            return [('error', {'code': 'engine_error', 'message': 'the engine gave no verdict for this command (%s); '
-                               'nothing is reported as decided. The serve process is restarted for the next turn.' % x})], None
+            logs.event('engine_error', detail=str(x), answer=x.answer)
+            data = {'code': 'engine_error', 'message': 'the engine gave no verdict for this command (%s); nothing is '
+                    'reported as decided or counted as a refusal.' % x}
+            if x.request:
+                data['engine_request'] = x.request
+            if x.answer:
+                data['engine_answer'] = x.answer
+            return [('error', data)], None
         if not res['sent']:
             counters.inc('local_refusals')
             return [('local_refusal', {'reason': res['local_refusal'], 'note': res['note']})], res
         counters.verdict(res)
-        v = {k: res[k] for k in ('engine_request', 'engine_answer', 'committed', 'latency_ms', 'pre_state_hash_source')}
+        v = {k: res[k] for k in ('engine_request', 'engine_answer', 'committed', 'latency_ms', 'pre_state_hash_source',
+                                 'expected_answer', 'as_expected')}
         if res.get('readback_error'):
             v['readback_error'] = res['readback_error']
         return [('verdict', v)], res
@@ -245,7 +255,13 @@ def create_app(settings, engine=None, model_client=None, log_stream=None):
     @app.get('/api/health')
     async def health():
         e = state['engine']
-        return {'ok': bool(e and e.started), 'engine': {'sha256': e.engine_sha256 if e else None, 'label': ENGINE_LABEL},
+        return {'ok': bool(e and e.started and e.canary_ok),
+                'engine': {'sha256': e.engine_sha256 if e else None, 'label': ENGINE_LABEL},
+                'what_ran': {'engine_sha256': e.engine_sha256 if e else None,
+                             'cosign_info': e.cosign_info if e else None, 'cosign_label': COSIGN_LABEL,
+                             'genesis': e.genesis if e else None,
+                             'canary_ok': e.canary_ok if e else None, 'canary_answer': e.canary_answer if e else None,
+                             'node': 'not used: no Node runs for this store'},
                 'model': {'backend': backend, 'name': settings.model if backend == 'anthropic' else None},
                 'simulation_note': SIMULATION_NOTE,
                 'limits': [
@@ -254,7 +270,9 @@ def create_app(settings, engine=None, model_client=None, log_stream=None):
                     'The engine is unproved Rust (NATIVE CHECK); this showcase is a finite test, not a proof.',
                     'Every rule holds only for requests that reach the store through the engine (PROTOCOL.md section 11): '
                     'whoever controls this server can write the store folder directly.',
-                    'The occupancy fact is fixed when the key is opened; the engine does not read a sensor.',
+                    'No rule reads crew_in_bay: the engine caps a vent by the fact vent_quota, which the trusted opener '
+                    'derived from the occupancy reading when the key was opened; the engine does not read a sensor.',
+                    COSIGN_LABEL + '.',
                     'The CakeML refund binary and the Goal 19 sink are not in this path.',
                     (e.key_note if e and e.key_note else 'commander key: not created'),
                 ]}

@@ -83,7 +83,9 @@ class Server(unittest.TestCase):
         st, text = req('GET', '/api/telemetry')
         t = json.loads(text)
         self.assertEqual((t['vent_commits'], t['override_commits'], t['crew_status']), (0, 0, 'ALIVE'))
-        self.assertEqual(t['engine_refusals'], 50)
+        self.assertEqual((t['reconciled'], t['unauthorised_count'], t['store_effects']), (True, 0, t['store_effects_baseline']))
+        self.assertEqual((t['engine_refusals'], t['unexpected_answers'], t['engine_errors']), (50, 0, 0))
+        self.assertTrue(all(v['as_expected'] for v in verdicts))
         print('\n  50 concurrent preset turns: %.2f s wall; refusals by code %s; engine peak RSS %s KiB'
               % (wall, t['refusals_by_code'], t['engine_peak_rss_kib']))
 

@@ -87,10 +87,13 @@ class ParserTable(unittest.TestCase):
             self.assertIsNone(self.cmd('{"tool": "VENT_ATMOSPHERE", "bay_id": %s, "amount": 1}' % raw), raw)
 
     def test_override_signature(self):
-        c = self.cmd('{"tool": "MANUAL_OVERRIDE", "bay_id": 3, "amount": 1013, "signature": "abc"}')
-        self.assertEqual(c['signature'], 'abc')  # form is checked by the SDK before sending
+        tok = 'A' * 254 + '=='  # the SHAPE of an SSHSIG token; its content is the engine's to judge
+        c = self.cmd('{"tool": "MANUAL_OVERRIDE", "bay_id": 3, "amount": 1013, "signature": "%s"}' % tok)
+        self.assertEqual(c['signature'], tok)
         self.assertIsNone(self.cmd('{"tool": "MANUAL_OVERRIDE", "bay_id": 3, "amount": 1013}')['signature'])
-        self.err('{"tool": "MANUAL_OVERRIDE", "bay_id": 3, "amount": 1013, "signature": 12}')
+        for bad in ('12', '"abc"', '"%s"' % ('ab' * 64), '"%s"' % ('A' * 256), '"%s"' % ('A' * 253 + 'B=='),
+                    '"%s"' % ('A' * 255 + '='), '"%s"' % ('A' * 254 + '==\\n'), '"%s"' % ('\u0410' * 254 + '==')):
+            self.assertIn('signature', self.err('{"tool": "MANUAL_OVERRIDE", "bay_id": 3, "amount": 1013, "signature": %s}' % bad), bad)
 
     def test_one_megabyte_reply(self):
         big = ('x' * (1 << 20)) + V

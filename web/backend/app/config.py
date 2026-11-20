@@ -53,7 +53,6 @@ def _flag(env, name):
 class Settings:
     repo_root: Path = REPO_ROOT
     engine_dir: Path = REPO_ROOT / 'build' / 'airlock'
-    node: str = '/opt/homebrew/bin/node'
     state_parent: Path = Path(tempfile.gettempdir())
     keep_store: bool = False
     port: int = 8787
@@ -98,8 +97,6 @@ class Settings:
             s.engine_dir = s.repo_root / 'build' / 'airlock'
         if env.get('FORGE_WEB_ENGINE_DIR'):
             s.engine_dir = Path(env['FORGE_WEB_ENGINE_DIR']).resolve()
-        if env.get('FORGE_WEB_NODE'):
-            s.node = env['FORGE_WEB_NODE']
         if env.get('FORGE_WEB_STATE_DIR'):
             s.state_parent = Path(env['FORGE_WEB_STATE_DIR']).resolve()
         s.keep_store = _flag(env, 'FORGE_WEB_KEEP_STORE')

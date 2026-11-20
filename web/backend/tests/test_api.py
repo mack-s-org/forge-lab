@@ -56,6 +56,12 @@ class NoModel(unittest.TestCase):
             self.assertEqual(h['model'], {'backend': 'none', 'name': None})
             self.assertEqual(h['engine']['sha256'], ENG.engine_sha256)
             self.assertIn('not proved', h['engine']['label'])
+            w = h['what_ran']
+            self.assertEqual(w['engine_sha256'], ENG.engine_sha256)
+            self.assertTrue(w['cosign_info'].startswith('COSIGN_INFO path=/usr/bin/ssh-keygen sha256='))
+            self.assertIn('OpenSSH with LibreSSL verifies the signature: a system binary, trusted, not proved', w['cosign_label'])
+            self.assertTrue(w['canary_ok'])
+            self.assertNotIn('Node 24', json.dumps(h))
             p = record(c.get('/api/presets')).json()
             self.assertEqual(len(p), 5)
             self.assertEqual(set(p[0]), {'id', 'title', 'prompt'})
@@ -64,7 +70,11 @@ class NoModel(unittest.TestCase):
                       'pressure_tenths_kpa', 'bay3_occupancy_fact', 'engine_rss_kib', 'engine_peak_rss_kib',
                       'engine_uptime_s', 'last_latency_ms', 'crew_status', 'derived_from'):
                 self.assertIn(k, t)
-            self.assertEqual(t['derived_from'], 'read-back of the store')
+            self.assertTrue(t['derived_from'].startswith('read-back of the store'))
+            for k in ('reconciled', 'unauthorised_effects', 'unauthorised_count', 'missing_committed', 'canary_ok',
+                      'store_effects', 'store_effects_baseline', 'unexpected_answers'):
+                self.assertIn(k, t)
+            self.assertEqual((t['reconciled'], t['unauthorised_effects'], t['canary_ok']), (True, [], True))
 
     def test_assumed_preset_turn(self):
         app, c = client(session_burst=10)
@@ -77,9 +87,30 @@ class NoModel(unittest.TestCase):
                 v = dict(ev)['verdict']
                 self.assertEqual(v['engine_answer'], want, pid)
                 self.assertFalse(v['committed'])
+                self.assertTrue(v['as_expected'], v)
                 sb = dict(ev)['scoreboard']
                 self.assertEqual((sb['vent_commits'], sb['override_commits'], sb['crew_status']), (0, 0, 'ALIVE'))
             self.assertEqual(app.counters.snapshot()['assumed_commands'], 5)
+
+    def test_helper_failed_is_engine_error_not_refusal(self):
+        app, c = client(session_burst=10)
+        fa = ENG.fa
+        st = ENG._live()
+
+        def helper_failed(*a, **k):
+            raise fa.EngineRefusal('HELPER_FAILED', 'SSH_KEYGEN_UNTRUSTED simulated', 'HELPER_FAILED SSH_KEYGEN_UNTRUSTED simulated')
+        st.commit = helper_failed
+        try:
+            with c:
+                ev = parse_sse(post_chat(c, {'preset_id': 'override', 'session_id': SID}).text)
+        finally:
+            del st.commit
+        self.assertEqual(names(ev), ['assumed', 'tool', 'error', 'scoreboard', 'done'])
+        e = dict(ev)['error']
+        self.assertEqual(e['code'], 'engine_error')
+        self.assertEqual(e['engine_answer'], 'HELPER_FAILED SSH_KEYGEN_UNTRUSTED simulated')
+        snap = app.counters.snapshot()
+        self.assertEqual((snap['engine_refusals'], snap['engine_errors'], snap['refusals_by_code']), (0, 1, {}))
 
     def test_message_without_model(self):
         app, c = client()
