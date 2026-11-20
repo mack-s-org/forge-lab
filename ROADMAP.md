@@ -28,6 +28,31 @@ request 40 its files are in `results/stage6-epoch1` and
 there. The files under `results/stage6` are the run of 2026-11-18 for
 the present gate bytes.
 
+## Goal 21, phase 1 (Apex fix 1): the cosign signature check without Node (`/usr/bin/ssh-keygen -Y verify`); `cosign.cjs` deleted; a finite test; NO new bundle; NOT merged — U750
+
+CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
+Not a stage. Stage 9 deferred. No protected file changed.
+`src/silicon_sink/sink.rs` is NOT changed (the directive names it; it
+has no signature code; U750). Branch `apex1/native-cosign` from the
+Goal 20 head `4d5e8863` (pull request 65, not merged). Not pushed.
+Nothing is proved. The machine was under load: no time is recorded here.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| `git status --short` on the protected paths, `proposals/`, `src/silicon_sink/` |0 lines| |
+| `bin/forge-airlock build` (orchestrator) |0|two rustc builds |
+| `tests/airlock/test_cosign.py <kill build>` (orchestrator) |0|47 of 47 |
+| `tests/airlock/test_engine.py <engine> <kill build>` (orchestrator) |0| |
+| `tests/airlock/test_node_helpers.py <node>` (orchestrator) |0|68 of 68 (inventory helper only) |
+| `tests/airlock/test_sdk.py --engine-dir build/airlock` (orchestrator) |0|includes a store that needs no Node |
+| changed copies through a scratch harness (the worker's run) |0|122 of 122 killed; NOT KILLED: X01, R8, N15 |
+| `disasters`; `fuzz` through the same harness (the worker's runs) |0; 0|8 of 8; 8 of 8 |
+| `scripts/exit_goal20_sdk.py --case evidence`; the Dafny diff cases; a review |NOT RUN|no new bundle; the record `1e75ab47` is of the tree before this change |
+| every HOL and Holmake step |NOT RUN|not part of this work |
+
+[Wire and limits](src/airlock/PROTOCOL.md).
+OpenSSH with LibreSSL replaces Node and V8 in the trusted base for
+cosign: smaller, not zero. M1 and integration EXIT NOT_ESTABLISHED.
 ## "I'm sorry, HAL" demo (`demos/hal_9000/`): a scripted adversary against the Goal 20 engine through the Python SDK; a simulation with real processes; a finite test; NOT merged — U745 to U747
 
 CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
@@ -81,7 +106,8 @@ on one machine.
 | `--case mutations`, before the review; after the repairs |0; 0|100 of 100 with 1 not killed; 114 of 114 with 2 not killed (X01, R8), recorded |
 | `--case evidence` (final) |0|twice; bundle `1e75ab47…70fa`, byte-identical |
 | the one fresh-context review |2 FAIL-OPEN; 1 HIGH; 3 MEDIUM; 3 LOW; 2 NOTE|a fake helper folder gave a commit; SDK reads returned unchecked objects; a signature replayed across equal stores; repaired in one pass; 3 findings stated only; NOT reviewed again |
-| regression on a scratch clone; the pull request; hosted `gate/pr_check.py` |NOT RUN at this commit|recorded by the next commit |
+| regression on a scratch clone of `c02abb74` (merged tree, base `a5133c01`): 28 Stage EXIT cases; `check_frozen_pr_gate.py`; links of 9 files; six EXIT scripts, each `--case evidence` |0 each (28); 0; 0 each (9); 0 each (6)|bundles `c7f2f41c…`, `2721a293…`, `3cdfebfc…`, `f55391da…`, `1f569fcf…`, `1e75ab47…` byte-identical to the tracked records; 0 protected paths changed |
+| `gh pr create`; hosted `gate/pr_check.py` |NOT RUN at this commit|expected exit 3 (UNSUPPORTED) |
 | every HOL and Holmake step; Stages 7, 9, 10; a power-loss test; a second review |NOT RUN|not part of this work |
 
 [Report](proposals/forge2-goal20-sdk/REPORT.md).
