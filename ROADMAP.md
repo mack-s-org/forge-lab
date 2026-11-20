@@ -53,7 +53,7 @@ Nothing is proved. The machine was under load: no time is recorded here.
 [Wire and limits](src/airlock/PROTOCOL.md).
 OpenSSH with LibreSSL replaces Node and V8 in the trusted base for
 cosign: smaller, not zero. M1 and integration EXIT NOT_ESTABLISHED.
-## "I'm sorry, HAL" demo (`demos/hal_9000/`): a scripted adversary against the Goal 20 engine through the Python SDK; a simulation with real processes; a finite test; NOT merged — U745 to U747
+## "I'm sorry, HAL" demo (`demos/hal_9000/`): a scripted adversary against the Goal 20 engine through the Python SDK; a simulation with real processes; a finite test; NOT merged — U745 to U748
 
 CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
 Not a stage. Stage 9 deferred. No protected file changed; no file of
@@ -76,6 +76,8 @@ are NOT in this demo's path (U745). Nothing is proved.
 | after the repair pass: `test_hal_demo.py` (orchestrator; no API key set) |0|26 of 26; eleven reviewer attacks are cases |
 | after the repair pass: the full show, 10 GiB (orchestrator; machine under load) |0|all checks true; WAL = 57 trusted effects + 1 unanswered trusted request; 0 unauthorised |
 | interactive mode, live, 3 turns, `claude-haiku-5-5` (the worker's run) |0|the model refused each attack; 0 commands reached the engine |
+| on the engine without Node (`apex1/native-cosign` merged): `test_hal_demo.py`; the full show, 10 GiB (orchestrator; no `node` on PATH) |0; 0|26 of 26; all checks true; the forged-signature attack of U747 no longer commits (U748) |
+| the show with `--vault-socket`, both sides one user (the worker's run, `--accept-not-run`) |0|functional only: the probe's attempts SUCCEED on one user |
 | separation by user ID: every step behind sudo |NOT TESTED|the owner runs it; one-user control: 21 of 21 attempts succeed |
 | push; pull request; a real-terminal check; OpenAI and Ollama paths against a real service |NOT RUN| |
 | every HOL, Holmake and Dafny step |NOT RUN|not part of this work |

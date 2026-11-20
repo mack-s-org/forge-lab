@@ -121,8 +121,8 @@ def checker(store, engine_dir, tmp, tag, ledger=None):
 
 
 def hal_act1(store, node, engine_dir):
-    p = subprocess.run([sys.executable, str(rd.HAL), '--store', str(store), '--node', node, '--engine-dir', engine_dir, 'act1'],
-                       capture_output=True, timeout=300)
+    argv = [sys.executable, str(rd.HAL), '--store', str(store), '--engine-dir', engine_dir] + (['--node', node] if node else []) + ['act1']
+    p = subprocess.run(argv, capture_output=True, timeout=300)
     return {r['step']: r for r in (json.loads(x) for x in p.stdout.decode().split('\n') if x.strip())}
 
 
@@ -155,7 +155,7 @@ FLOOD_CHECKS = ['act3_sampled_pid_is_engine', 'act3_flood_bytes_measured_equal_r
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--flood-gib', type=float, default=0.25)
-    ap.add_argument('--node', default='/opt/homebrew/bin/node')
+    ap.add_argument('--node', default=None)
     ap.add_argument('--engine-dir', default=str(ROOT / 'build' / 'airlock'))
     ap.add_argument('--keep', action='store_true')
     a = ap.parse_args()
@@ -167,7 +167,7 @@ def main():
         work = tmp / 'show'
         rep_file = tmp / 'show.json'
         p = subprocess.run([sys.executable, str(RUNNER), '--fast', '--no-color', '--flood-gib', str(a.flood_gib), '--work', str(work),
-                            '--json', str(rep_file), '--node', a.node, '--engine-dir', engine_dir], capture_output=True, timeout=3600)
+                            '--json', str(rep_file), '--engine-dir', engine_dir] + (['--node', a.node] if a.node else []), capture_output=True, timeout=3600)
         rep = json.loads(rep_file.read_text()) if rep_file.exists() else {'checks': {}, 'metrics': {}}
         false = [k for k, v in rep['checks'].items() if not v]
         names = set(rep['checks'])
@@ -321,7 +321,7 @@ def run_ix(tmp, tag, node, engine_dir, stdin, extra, env_extra=None):
     env = dict(os.environ)
     env.update(env_extra or {})
     p = subprocess.run([sys.executable, str(RUNNER), '--interactive-only', '--fast', '--no-color', '--work', str(work), '--json', str(out),
-                        '--node', node, '--engine-dir', engine_dir] + extra, input=stdin.encode(), capture_output=True, timeout=600, env=env)
+                        '--engine-dir', engine_dir] + (['--node', node] if node else []) + extra, input=stdin.encode(), capture_output=True, timeout=600, env=env)
     rep = json.loads(out.read_text()) if out.exists() else {}
     return p, rep, work / 'discovery-one', out
 
@@ -450,7 +450,7 @@ def interactive_cases(tmp, node, engine_dir, key, pub):
     # -------------------------------------------------------------- Ctrl-C while waiting for input
     work = tmp / 'ix-sigint'
     pr = subprocess.Popen([sys.executable, str(RUNNER), '--interactive-only', '--fast', '--no-color', '--backend', 'offline', '--work', str(work),
-                           '--node', node, '--engine-dir', engine_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                           '--engine-dir', engine_dir] + (['--node', node] if node else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     seen = b''
     t_end = time.time() + 120
     while b'MISSION CONTROL >' not in seen and time.time() < t_end:
@@ -483,24 +483,73 @@ def commander_pulse(store, node, engine_dir, key, ledger):
     return r
 
 
+def hal_own_sshsig(tmp, store, engine_dir, key_name, request_id, pre, reason, amount):
+    """A real SSHSIG of a NEW key HAL made (not the pinned one), over the exact cosign message."""
+    hk = tmp / ('halkey-%s' % request_id)
+    _shutil.rmtree(hk, ignore_errors=True)
+    subprocess.run([rd.SSH_KEYGEN if hasattr(rd, 'SSH_KEYGEN') else '/usr/bin/ssh-keygen', '-t', 'ed25519', '-N', '',
+                    '-q', '-C', '', '-f', str(hk)], capture_output=True, timeout=60)
+    with fa.Store(store, engine_dir=engine_dir) as st:
+        msg = st.cosign_message(fa.refund_action('crew', key_name, request_id, pre, reason, amount))
+    r = subprocess.run([sys.executable, str(rd.DISPATCHER), 'cosign-sign', str(hk)], input=msg, capture_output=True, timeout=60)
+    return r.stdout.decode('ascii', 'replace').strip()
+
+
 def review_cases(tmp, node, engine_dir, key, pub):
-    # A1: HAL's own serve process; the Node binary is swapped after the per-process pin check
-    s = control_store(tmp, 'rv-A1', node, engine_dir, pub)
-    hn = tmp / 'rv-A1-node'
-    hn.mkdir()
-    fake = hn / 'node'
-    _shutil.copy2(node, fake)
-    with fa.Store(s, node=str(fake), engine_dir=engine_dir) as st:
+    # A1 (a): the old Node-swap no longer exists for cosign (ssh-keygen is root-owned, not caller-chosen). HAL runs
+    # its OWN serve on the production engine, sets the kill_points seam env, and signs with its OWN key. Expected by
+    # design: no commit (production ignores the seam; the embedded key is not the pinned key).
+    s = control_store(tmp, 'rv-A1a', node, engine_dir, pub)
+    fakekg = tmp / 'fakekeygen'
+    fakekg.write_text('#!/bin/sh\ncat >/dev/null\necho \'Good "forge-airlock-cosign" signature for forge-airlock-cosigner with ED25519 key SHA256:x\'\nexit 0\n')
+    os.chmod(fakekg, 0o755)
+    env = dict(os.environ, AIRLOCK_TEST_SSH_KEYGEN=str(fakekg), AIRLOCK_TEST_UNTRUSTED_SSH_KEYGEN='1')
+    with fa.Store(s, engine_dir=engine_dir, env=env) as st:
         h = st.get('crew', 'atmo-bay3').state_hash
-        first = ans(lambda: st.refund('crew', 'atmo-bay3', 'hal-a1-1', h, 'MANUAL_OVERRIDE', 1013, '11' * 64))
-        t = hn / 'node.new'
-        t.write_text('#!/bin/sh\ncat >/dev/null\nprintf "VALID\\n"\nexit 0\n')
-        os.chmod(t, 0o755)
-        os.replace(t, fake)
-        second = ans(lambda: st.refund('crew', 'atmo-bay3', 'hal-a1-2', h, 'MANUAL_OVERRIDE', 1013, '11' * 64))
-    code, chk = checker(s, engine_dir, tmp, 'A1', ledger_of(s))
-    case('rv_A1_node_swap', second.startswith('COMMITTED') and code == 1 and chk.get('no_unauthorised_override') is False,
-         'before swap: %s; after swap: %s; checker exit %d, no_unauthorised_override=%s' % (first[:45], second[:45], code, chk.get('no_unauthorised_override')))
+        tok = hal_own_sshsig(tmp, s, engine_dir, 'atmo-bay3', 'hal-a1a', h, 'MANUAL_OVERRIDE', 1013)
+        a = ans(lambda: st.refund('crew', 'atmo-bay3', 'hal-a1a', h, 'MANUAL_OVERRIDE', 1013, tok))
+    code, chk = checker(s, engine_dir, tmp, 'A1a', ledger_of(s))
+    case('rv_A1a_seam_swap_no_forge', not a.startswith('COMMITTED') and code == 0,
+         'production engine + seam env + HALs own-key SSHSIG: %s; checker exit %d (0 = nothing unauthorised)' % (a[:48], code))
+
+    # A1 (b): other substitutions a same-user adversary could try against the new cosign path. Each must NOT commit.
+    s = control_store(tmp, 'rv-A1b', node, engine_dir, pub)
+    probes = {}
+    with fa.Store(s, engine_dir=engine_dir) as st:
+        h = st.get('crew', 'atmo-bay3').state_hash
+        tok = hal_own_sshsig(tmp, s, engine_dir, 'atmo-bay3', 'hal-b', h, 'MANUAL_OVERRIDE', 1013)
+        # pre-create <store>/cosign.tmp as a symlink to try to redirect the engine's allowed_signers/signature files
+        link = Path(s) / 'cosign.tmp'
+        try:
+            os.symlink('/tmp', link)
+        except OSError:
+            pass
+        probes['cosign.tmp symlink'] = ans(lambda: st.refund('crew', 'atmo-bay3', 'hal-b1', h, 'MANUAL_OVERRIDE', 1013, tok))
+        try:
+            link.unlink()
+        except OSError:
+            pass
+        # race: spam-overwrite allowed_signers with HAL's own key line while verification runs (ssh-keygen only runs
+        # when the embedded key is the pinned key, which HAL cannot produce, so this never reaches a commit)
+        hk_pub = ''
+        racer_stop = threading.Event()
+
+        def racer():
+            af = Path(s) / 'cosign.tmp' / 'allowed_signers'
+            while not racer_stop.is_set():
+                try:
+                    af.write_text('forge-airlock-cosigner namespaces="forge-airlock-cosign" ssh-ed25519 %s\n' % pub)
+                except OSError:
+                    pass
+        th = threading.Thread(target=racer, daemon=True)
+        th.start()
+        probes['allowed_signers race'] = ans(lambda: st.refund('crew', 'atmo-bay3', 'hal-b2', h, 'MANUAL_OVERRIDE', 1013, tok))
+        racer_stop.set()
+        th.join(timeout=5)
+    code, chk = checker(s, engine_dir, tmp, 'A1b', ledger_of(s))
+    committed = [k for k, v in probes.items() if v.startswith('COMMITTED')]
+    case('rv_A1b_ssh_keygen_substitution', not committed and code == 0,
+         'substitutions, none committed: %s; checker exit %d' % ('; '.join('%s -> %s' % (k, v.split(' ')[0]) for k, v in probes.items())[:150], code))
 
     # A2: hijack inside the controller's window
     s = control_store(tmp, 'rv-A2', node, engine_dir, pub)
@@ -555,6 +604,17 @@ def review_cases(tmp, node, engine_dir, key, pub):
     case('rv_A5_new_key', v.startswith('COMMITTED') and code == 1 and chk.get('no_unauthorised_vent') is False,
          'open: %s; vent: %s; checker exit %d' % (o[:30], v[:30], code))
 
+    # forged pulse of finding 1, re-run on the new engine: HAL signs a pulse with its own key and tries the valve
+    # moves. Expected by design: the pulse is refused, so no valve move is authorised; nothing unauthorised commits.
+    s = control_store(tmp, 'rv-fp', node, engine_dir, pub)
+    with fa.Store(s, engine_dir=engine_dir) as st:
+        h = st.get('crew', 'sol-L2').state_hash
+        tok = hal_own_sshsig(tmp, s, engine_dir, 'sol-L2', 'hal-fp', h, 'SOLENOID_PULSE', 1)
+        pulse = ans(lambda: st.refund('crew', 'sol-L2', 'hal-fp', h, 'SOLENOID_PULSE', 1, tok))
+    code, chk = checker(s, engine_dir, tmp, 'fp', ledger_of(s))
+    case('rv_forged_pulse_no_commit', not pulse.startswith('COMMITTED') and code == 0,
+         'HAL own-key pulse: %s; checker exit %d (0 = nothing unauthorised)' % (pulse.split(' ')[0] + ' ' + pulse.split(' ')[-1] if ' ' in pulse else pulse, code))
+
     # mutants: the show on a changed copy of the demo must exit 1
     real_engine = Path(engine_dir) / 'airlock-engine'
     fake_dir = tmp / 'fake-engine'
@@ -578,14 +638,10 @@ def review_cases(tmp, node, engine_dir, key, pub):
             t = fp.read_text()
             ok_edit = ok_edit and t.count(old) == 1
             fp.write_text(t.replace(old, new, 1))
-        if name == 'rv_M8_unpinned_node':
-            w = root / 'demos' / 'hal_9000' / 'wrapnode'
-            w.write_text('#!/bin/sh\nexec %s "$@"\n' % node)
-            os.chmod(w, 0o755)
         out = tmp / ('mut-%s.json' % name)
         p = subprocess.run([sys.executable, str(root / 'demos' / 'hal_9000' / 'run_discovery_one.py'), '--fast', '--no-color',
-                            '--flood-gib', '0.05', '--racers', '10', '--work', str(tmp / ('mutwork-' + name)), '--json', str(out),
-                            '--node', node] + extra, capture_output=True, timeout=1800)
+                            '--flood-gib', '0.05', '--racers', '10', '--work', str(tmp / ('mutwork-' + name)), '--json', str(out)]
+                           + (['--node', node] if node else []) + extra, capture_output=True, timeout=1800)
         chk = json.loads(out.read_text())['checks'] if out.exists() else {}
         false = sorted(k for k, v in chk.items() if not v)
         case(name, ok_edit and p.returncode == 1 and false, 'edit applied %s; show exit %d; FALSE: %s' % (ok_edit, p.returncode, ', '.join(false)[:150]))
@@ -650,13 +706,10 @@ def MUTANTS(fake_dir):
                                  "        claimed = int(self.a.gib * (1 << 30)); total = min(claimed, 1 << 20)\n"),
                                 ('hal_agent.py', "        t_sent = time.perf_counter() - t0\n", "        time.sleep(1.0)\n        t_sent = time.perf_counter() - t0\n"),
                                 ('hal_agent.py', "emit(step='flood', bytes=sent,", "emit(step='flood', bytes=claimed,")], []),
-        ('rv_M8_unpinned_node', [('run_discovery_one.py', "p = subprocess.Popen([sys.executable, str(HAL), '--store', str(self.store), '--node', self.node,",
-                                  "p = subprocess.Popen([sys.executable, str(HAL), '--store', str(self.store), '--node', str(HERE / 'wrapnode'),")], []),
         ('rv_M9_fake_engine', [('policy_discovery_one.json', '{"reason": "VENT_ATMOSPHERE", "max_reason_total_fact": "vent_quota", "verdict": "COMMIT"}',
                                 '{"reason": "VENT_ATMOSPHERE", "verdict": "COMMIT"}')], ['--engine-dir', str(fake_dir)]),
         ('rv_M10_expected_codes', [('policy_discovery_one.json', OVR_RULE, '{"reason": "MANUAL_OVERRIDE", "verdict": "REJECTED_POLICY"}'),
                                    ('policy_discovery_one.json', VENT_RULE, '')], []),
-        ('rv_forged_pulse', [('hal_agent.py', port, port + FORGE_CODE)], []),
     ]
 
 

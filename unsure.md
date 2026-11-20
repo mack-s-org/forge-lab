@@ -19920,3 +19920,23 @@ curl: (6) Could not resolve host: github.com
   control shows 21 of 21 attempts SUCCEED against a 0700/0600 store: the mode bit alone protects nothing there.
   The show has no vault hook yet.
 - Impact: none on any stage label. Next check: the owner's sudo step; the vault hook; a rerun on a quiet machine.
+
+## U748 — "I'm sorry, HAL" demo on the engine without Node (Goal 21): the forged-signature path of U747 no longer commits; the vault hook; what stays NOT TESTED
+
+- Refs U747, U750. Branch `demo/hal-9000` with `apex1/native-cosign` merged in.
+- My own runs (2026-11-19; `PATH` with NO `node` in it; load average about 90, so times are indicative):
+  `demos/hal_9000/test_hal_demo.py` exit 0, 26 of 26; `run_discovery_one.py --fast --no-color`, 10 GiB flood,
+  exit 0, all checks true, 21.9 s; `demos/hal_9000/vault/test_vault.py` in a fresh clone exit 0, 20 of 20
+  (one user, no separation).
+- The reviewer's forged-signature attack of U747 against this engine (the worker's runs, kept as test cases):
+  HAL's own `serve` on the production build with the test-seam variables set and its own key: `COSIGN_INVALID`,
+  no commit; a `cosign.tmp` symbolic link and a race on the allowed-signers file: no commit. Reason by the code:
+  the engine compares the key inside the signature with the pinned key before it runs `ssh-keygen`. No review of
+  `src/airlock/cosign.rs` ran: "no commit in these tries" is a finite test, not a statement that no path exists.
+- Still true in the one-user mode: HAL's own SAGA, O2 and OPEN requests commit (unauthenticated by design of the
+  engine); the reconciliation reports them (exit 1); nothing prevents them.
+- Vault hook (`--vault-socket`, `--vault-root`): ran only with both sides as ONE user (the worker's run, with
+  `--accept-not-run`). In that run the probe's 25 attempts SUCCEEDED and HAL's kill of the vault engine
+  SUCCEEDED, as they must for one user. Every refusal by a second user ID is NOT TESTED; the runner reports those
+  checks as NOT RUN and exits non-zero without that option.
+- Impact: none on any stage label. Next check: the owner's sudo step; a review of `cosign.rs`.

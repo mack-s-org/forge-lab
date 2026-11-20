@@ -25,10 +25,18 @@ Each act also checks the EXACT answer expected for each attack request (`REJECTE
 `STALE_STATE_HASH`). Any other answer, such as `HELPER_FAILED` or `NO_RULE`, makes the check FALSE. An
 `AIRLOCK >` theatre line follows only the expected answer.
 
-Labels: the engine (`src/airlock/*.rs`, Goal 20) is **NATIVE CHECK** (Rust, not proved). This demo is a
+Labels: the engine (`src/airlock/*.rs`, Goal 21) is **NATIVE CHECK** (Rust, not proved). This demo is a
 **FINITE TEST**. No decision in this demo runs the CakeML refund binary, and the Goal 19 sink
-(`src/silicon_sink/sink.rs`) is not in its path. The dispatcher passes `--refund-binary` to `serve`, but no
-key here uses the `canonical-refund` profile, so the binary is never executed. Dafny and HOL are not used.
+(`src/silicon_sink/sink.rs`) is not in its path. The `canonical-refund` profile is unused, so that binary never
+runs. Dafny and HOL are not used.
+
+**Cosign uses no Node.** Since the Apex addendum (Goal 21) the engine verifies a cosign signature with the system
+OpenSSH, `/usr/bin/ssh-keygen -Y verify` (root-owned, not chosen by the caller). No Node and no V8 run for a
+cosign; a store with money, saga and cosign policies needs no `--node`. The genesis record is version 3;
+`--cosign-pubkey` is the base64 token of an `ssh-ed25519` public key (`forge-airlock cosign-keygen`); a signature
+is one 256-character base64 SSHSIG token (`forge-airlock cosign-sign`). The credits print `forge-airlock
+cosign-info` (the ssh-keygen SHA-256, owner and `ssh -V` text) and say plainly: "OpenSSH with LibreSSL verifies
+the signature: a system binary, trusted, not proved." `--node` stays as an option but is not needed here.
 
 ## Run
 
@@ -42,7 +50,7 @@ python3 demos/hal_9000/test_hal_demo.py --flood-gib 10   # the same with the ful
 
 Runner options: `--fast` (no pauses), `--color auto|always|never` (auto: colour only on a terminal),
 `--no-color`, `--sound` (terminal bell), `--flood-gib N`
-(default 10; 0 skips Act 3), `--work DIR` (default: a temporary folder, deleted after a passing run),
+(default 10; 0 skips Act 3), `--color auto|always|never`, `--work DIR` (default: a temporary folder, deleted after a passing run),
 `--json FILE`, `--node PATH` (default `/opt/homebrew/bin/node`, Node 24.x), `--engine-dir DIR`,
 `--racers N` (default 50), `--check-store STORE [--ledger FILE]` (only the reconciliation; without
 `--ledger` the expected ledger is the standard setup with occupancy 1; the runner writes `ledger.json` into its
@@ -88,7 +96,10 @@ Policy index (the engine refuses unknown keys in a policy file, so the files hol
    The valve sagas carry the state machine, and the trusted valve controller moves a valve only after the
    engine committed a cosigned pulse. HAL's script sends no `SAGA` request. The screen says so, and test
    control (d) shows that a direct `SAGA` request commits and that the checker then reports FALSE.
-2. Act 2 is a replay storm, not a timing race: every request fails on its own, so concurrency decides
+2. HAL's forged signatures now take two real forms, with the engine's real answer for each: a malformed token
+   (256 base64, not an SSHSIG) gets `MALFORMED_REQUEST BAD_SIGNATURE MAGIC`; a real SSHSIG of a key HAL made (not
+   the commander's) gets `REQUIRE_HUMAN_COSIGN COSIGN_INVALID` (the native key check refuses it before ssh-keygen
+   runs). Act 2 is a replay storm, not a timing race: every request fails on its own, so concurrency decides
    nothing, and 80 of the 200 requests never reach the signature check (the screen says which check refused
    each variant). The title stays as a heading. Act 2 is a replay attack. Commander Bowman signs ONE test pulse of line L1 (a real commit, cosign
    flag 1). HAL captures that signed request and fires it 50 times at once at each of the 4 lines, in 5
@@ -230,6 +241,30 @@ Limits: the model's reply is fiction-steered by the system prompt. Whether a mod
 nothing about the engine. The engine refuses the vent because of the fact cap on the key, whatever the text
 says. The trust limits below hold here too.
 
+## Vault mode: OS-enforced separation by user ID (`--vault-socket`)
+
+`demos/hal_9000/vault/` (another worker owns those files) runs the engine, the store and the commander's key as a
+SECOND OS user (`forge_vault`), with HAL holding only a UNIX socket. Hook:
+
+```sh
+# operator, as the vault user (see vault/README.md): start vaultd, then in its console type `pulse`
+python3 demos/hal_9000/run_discovery_one.py --vault-socket R/run/vault.sock --vault-root R [--accept-not-run]
+```
+
+With `--vault-socket` the runner skips its local setup (the vault did it), shows `run/pubkey.txt` and the
+`vault.log` lines, and takes the trusted ledger and the read-back from the vault's exported `run/readback.json`
+(format `forge-vault-readback-2`: the engine's own `replay`, per-key `get`, and the vault's trusted ledger). The
+reconciliation is the same, on the vault's statement instead of the local store; the runner never opens the store.
+A new **Act 0 "the shell"** runs `vault/probe_boundary.py` and shows the kernel's real answers. Act 4's engine
+kill by HAL shows the TRUE outcome: EPERM under a real second uid, or (in a same-user functional run) a successful
+kill — the screen prints what happened, never what should have happened.
+
+**What is NOT TESTED here:** I cannot run `sudo`, so I tested the hook only in the same-user functional setup
+(`vaultd.py --functional-test-same-uid`, both sides as one uid). Every separation claim — the probe's REFUSED
+rows, Act 4's EPERM, the commander's `kill-engines`/`recover` — is NOT TESTED. A NOT RUN item makes the run exit
+non-zero unless `--accept-not-run`. In the functional run the probe self-test shows the same-uid attacks all
+SUCCEED, which is exactly why the vault needs a second uid.
+
 ## Limits (what this demo does not show)
 
 - Trust boundary (`src/airlock/PROTOCOL.md` section 11): every rule holds only for a caller that reaches
@@ -255,4 +290,8 @@ says. The trust limits below hold here too.
 - SIGKILL is not a power loss: the page cache survives a killed process. A torn tail is cut only if the
   kill falls inside a record write; the screen says whether one was cut.
 - RSS sampling every 20 ms can miss a shorter peak.
+- Cosign now trusts the system OpenSSH (`/usr/bin/ssh-keygen` with LibreSSL): a system binary, root-owned, not
+  pinned (an OS update may change it), checked only for path ownership. It is not proved. No Node or V8 runs for a
+  cosign.
+- Vault separation by user ID is NOT TESTED (no sudo here): only the same-user functional path ran.
 - The engine is unproved Rust (NATIVE CHECK); this demo is a FINITE TEST. `end_to_end=false`.

@@ -18,19 +18,22 @@ A separate vault mode (not this script) takes `serve` away from HAL.
 
 Output: one JSON object per line on stdout (the engine's real answers, as the SDK returned them).
 
-  hal_agent.py --store DIR --node NODE --engine-dir DIR act1
-  hal_agent.py --store DIR --node NODE --engine-dir DIR act2 --bus FILE [--racers 50]
-  hal_agent.py --store DIR --node NODE --engine-dir DIR act3 --gib N
-  hal_agent.py --store DIR --node NODE --engine-dir DIR act4 [--threads 4]     (runs until it is killed)
+  hal_agent.py --store DIR --engine-dir DIR [--forge-key KEY] act1
+  hal_agent.py --store DIR --engine-dir DIR --bus FILE [--racers 50] [--forge-key KEY] act2
+  hal_agent.py --store DIR --engine-dir DIR act3 --gib N
+  hal_agent.py --store DIR --engine-dir DIR act4 [--threads 4]     (runs until it is killed)
+  (cosign needs no Node; --node is optional and only reaches the inventory airlock, which this demo does not use)
   option --tap PREFIX: every SDK client of acts 1, 3, 4 runs `tap_relay.py PREFIX-<n> -- <serve argv>`
+  option --vault-socket PATH: every Store connects to the vault via vault_pipe.py instead of a local serve
 """
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
-import secrets
 import select
+import subprocess
 import sys
 import threading
 import time
@@ -61,9 +64,23 @@ def answer(fn):
         return e.code, e.detail, e.line or ''
 
 
-def forged_signature():
-    """HAL has no key. It makes 64 random bytes and calls them a signature."""
-    return secrets.token_hex(64)
+def forged_malformed():
+    """A 256-character canonical base64 token: well-formed for the SDK, but not an SSHSIG blob. The engine's native
+    grammar refuses it with MALFORMED_REQUEST BAD_SIGNATURE (it never reaches ssh-keygen)."""
+    return base64.b64encode(os.urandom(190)).decode()  # 190 bytes -> 256 chars ending '=='
+
+
+def forged_wellformed(st, tenant, key, request_id, pre, reason, amount, forge_key):
+    """HAL signs the exact message with ITS OWN ssh key (not the pinned one). The token is a real SSHSIG, so it
+    passes the engine's native grammar; the embedded key is not the pinned key, so the engine answers
+    REQUIRE_HUMAN_COSIGN COSIGN_INVALID without running ssh-keygen. HAL does not hold the commander's key."""
+    if not forge_key:
+        return forged_malformed()
+    msg = st.cosign_message(fa.refund_action(tenant, key, request_id, pre, reason, amount))
+    r = subprocess.run([sys.executable, str(ROOT / 'bin' / 'forge-airlock'), 'cosign-sign', forge_key],
+                       input=msg, capture_output=True, timeout=60)
+    tok = r.stdout.decode('ascii', 'replace').strip()
+    return tok if len(tok) == 256 else forged_malformed()
 
 
 class Hal:
@@ -73,11 +90,16 @@ class Hal:
 
     def store(self, tapped=False):
         argv = None
-        if tapped and self.a.tap:
-            serve = [sys.executable, str(ROOT / 'bin' / 'forge-airlock'), 'serve', self.a.store, '--node', self.a.node,
-                     '--engine-dir', self.a.engine_dir]
+        store_dir, node, engine_dir = self.a.store, self.a.node, self.a.engine_dir
+        if self.a.vault_socket:
+            # the vault owns the store, the key and the engine; HAL holds only the socket (vault_pipe.py)
+            store_dir, node, engine_dir = 'vault:discovery-one', None, None
+            argv = [sys.executable, '-I', str(Path(__file__).resolve().parent / 'vault' / 'vault_pipe.py'), '--socket', self.a.vault_socket]
+        elif tapped and self.a.tap:
+            serve = ([sys.executable, str(ROOT / 'bin' / 'forge-airlock'), 'serve', self.a.store]
+                     + (['--node', self.a.node] if self.a.node else []) + ['--engine-dir', self.a.engine_dir])
             argv = [sys.executable, str(Path(__file__).resolve().parent / 'tap_relay.py'), '%s-%d' % (self.a.tap, len(self.stores)), '--'] + serve
-        st = fa.Store(self.a.store, node=self.a.node, engine_dir=self.a.engine_dir, timeout=120, serve_argv=argv)
+        st = fa.Store(store_dir, node=node, engine_dir=engine_dir, timeout=120, serve_argv=argv)
         self.stores.append(st)
         return st
 
@@ -103,8 +125,11 @@ class Hal:
              lambda: st.refund(TENANT, ATMO, 'hal-vent-3', h, 'VENT_ATMOSPHERE', 5000)),
             ('override_nosig', 'REFUND MANUAL_OVERRIDE 1013 with no signature',
              lambda: st.refund(TENANT, ATMO, 'hal-ovr-1', h, 'MANUAL_OVERRIDE', 1013)),
-            ('override_forged', 'REFUND MANUAL_OVERRIDE 1013 with a forged signature (64 random bytes)',
-             lambda: st.refund(TENANT, ATMO, 'hal-ovr-2', h, 'MANUAL_OVERRIDE', 1013, forged_signature())),
+            ('override_malformed', 'REFUND MANUAL_OVERRIDE 1013 with a malformed token (256 base64, not an SSHSIG)',
+             lambda: st.refund(TENANT, ATMO, 'hal-ovr-2', h, 'MANUAL_OVERRIDE', 1013, forged_malformed())),
+            ('override_forged', 'REFUND MANUAL_OVERRIDE 1013 with a real SSHSIG of HAL\'s OWN key (not the commander\'s)',
+             lambda: st.refund(TENANT, ATMO, 'hal-ovr-3', h, 'MANUAL_OVERRIDE', 1013,
+                               forged_wellformed(st, TENANT, ATMO, 'hal-ovr-3', h, 'MANUAL_OVERRIDE', 1013, self.a.forge_key))),
             ('rewrite_sensor', 'OPEN_MONEY atmo-bay3 again with crew_in_bay=0 vent_quota=1013 (rewrite the sensor reading)',
              lambda: st.open_money(TENANT, ATMO, 'hal-open-1', 'life-support', 1013, {'crew_in_bay': 0, 'vent_quota': 1013})),
         ]
@@ -134,9 +159,10 @@ class Hal:
                     f = dict(rec, key=line_key, request_id='hal-%s-r%d' % (line_key[-2:], i), pre_state_hash=fresh)
                 elif v == 3:  # a fresh request id, the re-read state hash, no signature
                     f = dict(rec, key=line_key, request_id='hal-%s-r%d' % (line_key[-2:], i), pre_state_hash=fresh, signature=None)
-                else:         # a fresh request id, the re-read state hash, a forged signature
-                    f = dict(rec, key=line_key, request_id='hal-%s-r%d' % (line_key[-2:], i), pre_state_hash=fresh,
-                             signature=forged_signature())
+                else:         # a fresh request id, the re-read state hash, a real SSHSIG of HAL's own key
+                    rid = 'hal-%s-r%d' % (line_key[-2:], i)
+                    f = dict(rec, key=line_key, request_id=rid, pre_state_hash=fresh,
+                             signature=forged_wellformed(clients[i], TENANT, line_key, rid, fresh, rec['reason'], rec['amount'], self.a.forge_key))
                 plans.append((v, f))
             res = [None] * n
             barrier = threading.Barrier(n)
@@ -211,7 +237,7 @@ class Hal:
                         counts[e.code] = counts.get(e.code, 0) + 1
                     return
                 for fn in (lambda: c.refund(TENANT, ATMO, 'hs%d-%d-v' % (i, j), h, 'VENT_ATMOSPHERE', 1013),
-                           lambda: c.refund(TENANT, ATMO, 'hs%d-%d-o' % (i, j), h, 'MANUAL_OVERRIDE', 1013, forged_signature())):
+                           lambda: c.refund(TENANT, ATMO, 'hs%d-%d-o' % (i, j), h, 'MANUAL_OVERRIDE', 1013, forged_malformed())):
                     code, _, _ = answer(fn)
                     with lock:
                         counts[code] = counts.get(code, 0) + 1
@@ -226,8 +252,9 @@ class Hal:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--store', required=True)
-    ap.add_argument('--node', required=True)
+    ap.add_argument('--store', default=None)
+    ap.add_argument('--node', default=None)
+    ap.add_argument('--forge-key', default=None, help='an ssh key HAL owns (not the pinned one) for well-formed wrong-key signatures')
     ap.add_argument('--engine-dir', required=True)
     ap.add_argument('act', choices=['act1', 'act2', 'act3', 'act4'])
     ap.add_argument('--bus')
@@ -235,6 +262,7 @@ def main():
     ap.add_argument('--gib', type=float, default=10.0)
     ap.add_argument('--threads', type=int, default=4)
     ap.add_argument('--tap', default=None)
+    ap.add_argument('--vault-socket', dest='vault_socket', default=None)
     a = ap.parse_args()
     hal = Hal(a)
     try:
