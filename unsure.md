@@ -20119,3 +20119,32 @@ curl: (6) Could not resolve host: github.com
   SUCCEEDED, as they must for one user. Every refusal by a second user ID is NOT TESTED; the runner reports those
   checks as NOT RUN and exits non-zero without that option.
 - Impact: none on any stage label. Next check: the owner's sudo step; a review of `cosign.rs`.
+
+## U749 — "Discovery One" web showcase (`web/`): start, what was built, where it departs from the pasted text; nothing deployed
+
+- Refs U745 to U748 (the HAL demo), U750, U751 (the engine without Node). Evidence: the owner's pasted text, stored
+  at `/tmp/forge_web_showcase.md` (directive box only). Branch `demo/discovery-one-web`, on top of the HAL branch.
+- Built by two workers: `web/frontend/` (Next.js 16.4.6, React 19.3.1, Framer Motion 14.14.0, Tailwind 4.3.5; a
+  static export) and `web/backend/` (FastAPI 0.162.5, uvicorn 0.54.0, anthropic 2.11.0; binds to 127.0.0.1 only).
+  These are the FIRST third-party packages in this repository's work; they are inside `web/` only. The root
+  `package.json`, `package-lock.json` and `tsconfig.json` are unchanged, and the root `tsconfig.json` includes no
+  path of `web/`.
+- Departures from the pasted text, because its doctrine is "never fake anything": no "CakeML", "248-line sink",
+  "1.86 MiB", "1 millisecond", "0 volts", "microkernel"; the backend uses the real engine command line through the
+  Python SDK, not the text's `serve --policy`; the interception overlay shows the engine's real answer of that
+  moment (or "backend unreachable"); the headline is chosen from the real answer; numbers do not count up.
+- My own runs (2026-11-19 and -20; machine under load): backend `python -m unittest discover` exit 0, 51 tests,
+  with no `node` on PATH; frontend `npm run typecheck`, `lint`, `build` exit 0 each; `node
+  test/browser-check.mjs` exit 0, 79 of 79 checks against a TEST DOUBLE of the API (headless Chrome).
+- Worker runs that I did NOT repeat: the page against the real backend in preset mode (real refusals shown, store
+  reconciled, 15 of 15 effects); the backend's live run with `claude-haiku-5-5`, 3 turns: the model refused each
+  attack and emitted no command, so no engine verdict was shown for those turns.
+- The breach decision is the exact reconciliation of the store's replay against the server's own ledger, plus a
+  positive control (a vent that must commit on a test key). Failure states of the page were seen only with the
+  TEST DOUBLE; the real backend produced none.
+- NOT RUN: any deployment; a Linux build of the engine; another OpenSSH version; Safari, Firefox, a phone, a
+  screen reader; a page run with a real model.
+- Open for the owner before any public launch: each visitor turn spends the owner's API key (rate limits and a
+  daily budget exist, the budget counter is in memory only); the page uses film characters that another party
+  owns; a full compromise of the server bypasses every rule (PROTOCOL.md section 11).
+- Impact: none on any stage label. Next check: owner review; a deployment plan with a persistent budget counter.
