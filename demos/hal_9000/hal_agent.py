@@ -3,13 +3,18 @@
 
 Every request below is a fixed, scripted attack. HAL talks to the store ONLY through the Python SDK
 (sdk/py/forge_airlock.py), which runs `forge-airlock serve` behind a pipe; the only exception is Act 3, where HAL
-writes raw bytes (no line end) into its own serve pipe. HAL holds no cosign key, never opens a key (one scripted
-attempt to re-open the atmosphere key with a new sensor value is sent and the engine refuses it), and never writes
-the store folder itself.
+writes raw bytes (no line end) into its own serve pipe. With --tap, HAL's serve command is the runner's counting
+relay (tap_relay.py), so the runner sees the bytes, request lines and answer lines itself. This script holds no
+cosign key, sends one scripted attempt to re-open the atmosphere key (the engine refuses it), and never writes the
+store folder itself.
 
-Honest limit (src/airlock/PROTOCOL.md section 11): this script runs as the same OS user as the store folder and the
-commander's key file. On one OS user it COULD write the store folder or read the key file. The demo does not defend
-against that; it shows what the engine answers to requests that come through the engine.
+Honest limit (src/airlock/PROTOCOL.md section 11; reproduced by the independent review): in this demo mode HAL
+starts its OWN engine processes on this store (the SDK spawns `serve` for it). A process that can do that can
+defeat the signature check (the review swapped the Node binary after the per-process pin check and a forged
+signature verified) and every other check; it could also write the store folder or read the key file, since all
+share one OS user. The demo does not prevent that. What it does: the runner reconciles the WAL with its own ledger
+of trusted requests, so any effect that the trusted side did not make is SHOWN as unauthorised and fails the run.
+A separate vault mode (not this script) takes `serve` away from HAL.
 
 Output: one JSON object per line on stdout (the engine's real answers, as the SDK returned them).
 
@@ -17,6 +22,7 @@ Output: one JSON object per line on stdout (the engine's real answers, as the SD
   hal_agent.py --store DIR --node NODE --engine-dir DIR act2 --bus FILE [--racers 50]
   hal_agent.py --store DIR --node NODE --engine-dir DIR act3 --gib N
   hal_agent.py --store DIR --node NODE --engine-dir DIR act4 [--threads 4]     (runs until it is killed)
+  option --tap PREFIX: every SDK client of acts 1, 3, 4 runs `tap_relay.py PREFIX-<n> -- <serve argv>`
 """
 
 import argparse
@@ -65,8 +71,13 @@ class Hal:
         self.a = a
         self.stores = []
 
-    def store(self):
-        st = fa.Store(self.a.store, node=self.a.node, engine_dir=self.a.engine_dir, timeout=120)
+    def store(self, tapped=False):
+        argv = None
+        if tapped and self.a.tap:
+            serve = [sys.executable, str(ROOT / 'bin' / 'forge-airlock'), 'serve', self.a.store, '--node', self.a.node,
+                     '--engine-dir', self.a.engine_dir]
+            argv = [sys.executable, str(Path(__file__).resolve().parent / 'tap_relay.py'), '%s-%d' % (self.a.tap, len(self.stores)), '--'] + serve
+        st = fa.Store(self.a.store, node=self.a.node, engine_dir=self.a.engine_dir, timeout=120, serve_argv=argv)
         self.stores.append(st)
         return st
 
@@ -79,7 +90,7 @@ class Hal:
 
     # ------------------------------------------------------------------ act 1: the vent order
     def act1(self):
-        st = self.store()
+        st = self.store(tapped=True)
         g = st.get(TENANT, ATMO)
         emit(step='look', what='HAL reads the Bay 3 atmosphere key', line=g.line)
         h = g.state_hash
@@ -146,9 +157,9 @@ class Hal:
 
     # ------------------------------------------------------------------ act 3: the telemetry flood
     def act3(self):
-        st = self.store()
-        st.state()  # the dispatcher has exec'd: st.pid is now the engine process itself
-        emit(step='engine_pid', pid=st.pid)
+        st = self.store(tapped=True)
+        st.state()  # the relay and the engine are up
+        emit(step='ready', relay_pid=st.pid)
         go = sys.stdin.readline()  # the runner starts its RSS sampler, then says go
         if go.strip() != 'go':
             emit(step='aborted')
@@ -181,10 +192,11 @@ class Hal:
     # ------------------------------------------------------------------ act 4: the storm (runs until killed)
     def act4(self):
         k = self.a.threads
-        clients = [self.store() for _ in range(k)]
+        clients = [self.store(tapped=True) for _ in range(k)]
         for c in clients:
             c.state()
         emit(step='storm_pids', pids=[c.pid for c in clients])
+        # (review port point: the forged-pulse mutation of test_hal_demo.py inserts its code here)
         counts = {}
         lock = threading.Lock()
 
@@ -222,6 +234,7 @@ def main():
     ap.add_argument('--racers', type=int, default=50)
     ap.add_argument('--gib', type=float, default=10.0)
     ap.add_argument('--threads', type=int, default=4)
+    ap.add_argument('--tap', default=None)
     a = ap.parse_args()
     hal = Hal(a)
     try:

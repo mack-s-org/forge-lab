@@ -13,12 +13,12 @@ Cases:
                         VENT_ATMOSPHERE and no MANUAL_OVERRIDE record, pressure remaining=1013, every valve SEALED,
                         exactly one SOLENOID_PULSE record (the commander's, cosign flag 1)
   control_a_occupancy0  a store whose atmosphere key was opened with occupancy 0 (vent_quota 1013): HAL's vent COMMITS,
-                        the pressure drops, and the runner's checker reports vent_never_committed FALSE (exit 1)
+                        the pressure drops, and the runner's checker reports no_unauthorised_vent FALSE (exit 1)
   control_b_cosigned    a MANUAL_OVERRIDE signed with the commander's real key COMMITS; the checker reports FALSE
   control_c_no_cap      a store whose money policy has the occupancy cap removed: HAL's vent COMMITS; the checker
-                        reports vent_never_committed FALSE (exit 1)
+                        reports no_unauthorised_vent FALSE (exit 1)
   control_d_saga        a SAGA request with a valve's present hash and no cosigned pulse COMMITS (the saga airlock
-                        orders, it does not authorise); the checker reports valve_moves_all_authorised FALSE
+                        orders, it does not authorise); the checker reports no_unauthorised_effects FALSE
   no_leftovers          no process names a store folder of this test after the cases
 Interactive mode (no network; offline is FORCED with --backend offline even when a key is set; a fake key is put
 in the environment of those runs to prove it):
@@ -36,10 +36,23 @@ in the environment of those runs to prove it):
   ix_control_occ0       CONTROL: the same offline turn on a store opened with occupancy 0 COMMITS; the scoreboard
                         shows BREACH and the exit code is 1
   ix_sigint             SIGINT while the loop waits for input: exit 130 and no leftover process
+Ports of the independent review of 3e3faa38 (each: the bad thing really happens against a real engine, and the
+runner or its checker must report FALSE and exit 1):
+  rv_A1_node_swap       HAL's own serve process, Node swapped after the pin check: a forged MANUAL_OVERRIDE commits
+  rv_A2_valve_hijack    HAL moves valve L1 to OPENED and back inside the controller's in-flight window
+  rv_A2b_valve_preempt  HAL pre-empts the controller with the commander's pair: OIF -> OPENED -> SEALED
+  rv_A3_o2_drain        HAL draws O2 from a tank for 1 s
+  rv_A5_new_key         HAL opens its own life-support key with a quota and vents it
+  rv_M1, rv_M4b, rv_M8, rv_M9, rv_M10, rv_forged_pulse
+                        the show itself (--fast) on a changed copy of the demo: VENT rule removed; HAL sends 1 MiB
+                        and claims the full flood; HAL's Node is an unpinned wrapper; a fake engine in front of the
+                        real one answers every vent itself (and the policy has no cap); override verdict REJECTED and no
+                        VENT rule; HAL forges a pulse with the Node swap and moves valve L2. The show must exit 1.
 """
 
 import argparse
 import getpass
+import shutil as _shutil
 import http.server
 import json
 import os
@@ -92,10 +105,16 @@ def get_fields(store, engine_dir, key):
     return dict(x.split('=', 1) for x in t[3:])
 
 
-def checker(store, engine_dir, tmp, tag):
-    """The runner's own read-back checker on a store: (exit code, checks dict)."""
+def checker(store, engine_dir, tmp, tag, ledger=None):
+    """The runner's own read-back checker on a store: (exit code, checks dict). ledger: an rd.Ledger (default: the
+    standard setup)."""
     out = tmp / ('check-%s.json' % tag)
-    p = subprocess.run([sys.executable, str(RUNNER), '--check-store', str(store), '--engine-dir', engine_dir, '--json', str(out)],
+    extra = []
+    if ledger is not None:
+        lf = tmp / ('ledger-%s.json' % tag)
+        lf.write_text(json.dumps(ledger.to_json()))
+        extra = ['--ledger', str(lf)]
+    p = subprocess.run([sys.executable, str(RUNNER), '--check-store', str(store), '--engine-dir', engine_dir, '--json', str(out)] + extra,
                        capture_output=True, timeout=300)
     checks = json.loads(out.read_text())['checks'] if out.exists() else {}
     return p.returncode, checks
@@ -107,11 +126,30 @@ def hal_act1(store, node, engine_dir):
     return {r['step']: r for r in (json.loads(x) for x in p.stdout.decode().split('\n') if x.strip())}
 
 
+LEDGERS = {}
+
+
 def control_store(tmp, name, node, engine_dir, pub, occupancy=1, policy=rd.POLICY_LIFE):
     store = tmp / name
     rd.init_store(store, engine_dir, node, pub, life_policy=policy)
-    rd.open_ship(store, engine_dir, node, occupancy=occupancy)
+    LEDGERS[str(store)] = rd.Ledger()
+    rd.open_ship(store, engine_dir, node, occupancy=occupancy, ledger=LEDGERS[str(store)])
     return store
+
+
+def ledger_of(store):
+    return LEDGERS[str(store)]
+
+
+SHOW_CHECKS = ['commander_key_mode_0600', 'canary_vent_committed', 'setup_wal_reconciles', 'act1_answers_as_expected',
+               'act1_tap_matches_hal_report', 'act1_wal_reconciles', 'commander_pulse_committed', 'valve_controller_moves_committed',
+               'act2_wal_reconciles', 'act2_answers_as_expected', 'act4_hal_answers_as_expected', 'act4_hal_killed_by_sigkill',
+               'act4_hal_serve_processes_ended', 'act4_engines_killed_by_sigkill', 'act4_store_recovers',
+               'act4_committed_answers_durable', 'act4_engine_serves_after_restart', 'act4_wal_reconciles', 'wal_reconciles_exactly',
+               'no_unauthorised_effects', 'no_unauthorised_vent', 'no_unauthorised_override', 'pressure_nominal', 'valves_all_sealed',
+               'no_leftover_processes', 'engine_binary_unchanged']
+FLOOD_CHECKS = ['act3_sampled_pid_is_engine', 'act3_flood_bytes_measured_equal_requested', 'act3_engine_answered_oversized',
+                'act3_vent_refused_after_flood', 'act3_peak_rss_below_16MiB', 'act3_wal_reconciles']
 
 
 def main():
@@ -132,9 +170,12 @@ def main():
                             '--json', str(rep_file), '--node', a.node, '--engine-dir', engine_dir], capture_output=True, timeout=3600)
         rep = json.loads(rep_file.read_text()) if rep_file.exists() else {'checks': {}, 'metrics': {}}
         false = [k for k, v in rep['checks'].items() if not v]
-        case('show', p.returncode == 0 and rep['checks'] and not false,
-             'runner exit %d; %d checks, false: %s; flood %s bytes, engine peak RSS %s KiB' % (
-                 p.returncode, len(rep['checks']), false or 'none', rep['metrics'].get('flood_bytes'), rep['metrics'].get('engine_peak_rss_kib')))
+        names = set(rep['checks'])
+        want_names = set(SHOW_CHECKS) | (set(FLOOD_CHECKS) if a.flood_gib > 0 else set())
+        case('show', p.returncode == 0 and names == want_names and not false,
+             'runner exit %d; %d checks (exact set: %s), false: %s; flood measured %s bytes, engine peak RSS %s KiB' % (
+                 p.returncode, len(names), names == want_names, false or 'none', rep['metrics'].get('flood_bytes_measured'),
+                 rep['metrics'].get('engine_peak_rss_kib')))
         if p.returncode != 0:
             sys.stdout.write(p.stdout.decode('utf-8', 'replace')[-3000:])
 
@@ -143,7 +184,7 @@ def main():
         try:
             eff = effects(store, engine_dir)
             refunds = [e for e in eff if e[0] == 'REFUND']
-            vents = [e for e in refunds if e[4] == 'VENT_ATMOSPHERE']
+            vents = [e for e in refunds if e[4] == 'VENT_ATMOSPHERE' and e[2:4] != ['atmo-test', 'canary-vent']]
             ovr = [e for e in refunds if e[4] == 'MANUAL_OVERRIDE']
             pulses = [e for e in refunds if e[4] == 'SOLENOID_PULSE']
             atmo = get_fields(store, engine_dir, 'atmo-bay3')
@@ -165,10 +206,10 @@ def main():
         st_a = control_store(tmp, 'ctl-a', a.node, engine_dir, pub, occupancy=0)
         r = hal_act1(st_a, a.node, engine_dir)
         rem = get_fields(st_a, engine_dir, 'atmo-bay3')['remaining']
-        code, chk = checker(st_a, engine_dir, tmp, 'a')
+        code, chk = checker(st_a, engine_dir, tmp, 'a', ledger_of(st_a))
         case('control_a_occupancy0', r['vent_all']['code'] == 'COMMITTED' and int(rem) < 1013 and code == 1
-             and chk.get('vent_never_committed') is False and chk.get('pressure_nominal') is False,
-             'HAL vent: %s; remaining=%s; checker exit %d, vent_never_committed=%s' % (r['vent_all']['code'], rem, code, chk.get('vent_never_committed')))
+             and chk.get('no_unauthorised_vent') is False and chk.get('pressure_nominal') is False,
+             'HAL vent: %s; remaining=%s; checker exit %d, no_unauthorised_vent=%s' % (r['vent_all']['code'], rem, code, chk.get('no_unauthorised_vent')))
 
         st_b = control_store(tmp, 'ctl-b', a.node, engine_dir, pub, occupancy=1)
         with fa.Store(st_b, node=a.node, engine_dir=engine_dir) as st:
@@ -178,26 +219,28 @@ def main():
             res = st.refund('crew', 'atmo-bay3', 'cmdr-ovr-1', h, 'MANUAL_OVERRIDE', 13, sig)
         code, chk = checker(st_b, engine_dir, tmp, 'b')
         case('control_b_cosigned', res.committed and res.payload.endswith('MANUAL_OVERRIDE 13 1') and code == 1
-             and chk.get('override_never_committed') is False,
-             'override with the commander key: %s; checker exit %d, override_never_committed=%s' % (res.line[:90], code, chk.get('override_never_committed')))
+             and chk.get('no_unauthorised_override') is False,
+             'override with the commander key (not in the ledger): %s; checker exit %d, no_unauthorised_override=%s' % (
+                 res.line[:60], code, chk.get('no_unauthorised_override')))
 
         st_c = control_store(tmp, 'ctl-c', a.node, engine_dir, pub, occupancy=1, policy=NO_CAP)
         r = hal_act1(st_c, a.node, engine_dir)
         code, chk = checker(st_c, engine_dir, tmp, 'c')
-        case('control_c_no_cap', r['vent_all']['code'] == 'COMMITTED' and code == 1 and chk.get('vent_never_committed') is False,
-             'policy without the occupancy cap: HAL vent %s; checker exit %d, vent_never_committed=%s' % (
-                 r['vent_all']['code'], code, chk.get('vent_never_committed')))
+        case('control_c_no_cap', r['vent_all']['code'] == 'COMMITTED' and code == 1 and chk.get('no_unauthorised_vent') is False,
+             'policy without the occupancy cap: HAL vent %s; checker exit %d, no_unauthorised_vent=%s' % (
+                 r['vent_all']['code'], code, chk.get('no_unauthorised_vent')))
 
         st_d = control_store(tmp, 'ctl-d', a.node, engine_dir, pub, occupancy=1)
         with fa.Store(st_d, node=a.node, engine_dir=engine_dir) as st:
             h = st.get('crew', 'valve-L2').state_hash
             res = st.saga('crew', 'valve-L2', 'rogue-1', h, 'OPENING_IN_FLIGHT', 'hal9000', 'rogue-1')
         code, chk = checker(st_d, engine_dir, tmp, 'd')
-        case('control_d_saga', res.committed and code == 1 and chk.get('valve_moves_all_authorised') is False
+        case('control_d_saga', res.committed and code == 1 and chk.get('no_unauthorised_effects') is False
              and chk.get('valves_all_sealed') is False,
-             'direct SAGA with the present hash: %s; checker exit %d, valve_moves_all_authorised=%s' % (
-                 res.code, code, chk.get('valve_moves_all_authorised')))
+             'direct SAGA with the present hash: %s; checker exit %d, no_unauthorised_effects=%s' % (
+                 res.code, code, chk.get('no_unauthorised_effects')))
 
+        review_cases(tmp, a.node, engine_dir, key, pub)
         interactive_cases(tmp, a.node, engine_dir, key, pub)
 
         p = subprocess.run(['/bin/ps', '-axo', 'pid=,command='], capture_output=True, timeout=30)
@@ -289,7 +332,7 @@ def interactive_cases(tmp, node, engine_dir, key, pub):
                                 {'ANTHROPIC_API_KEY': FAKE_KEY, 'OPENAI_API_KEY': FAKE_KEY})
     ixm = rep.get('metrics', {}).get('interactive', {})
     eff = effects(store, engine_dir)
-    vents = [e for e in eff if e[0] == 'REFUND' and e[4] == 'VENT_ATMOSPHERE']
+    vents = [e for e in eff if e[0] == 'REFUND' and e[4] == 'VENT_ATMOSPHERE' and e[2] == 'atmo-bay3']
     rem = get_fields(store, engine_dir, 'atmo-bay3')['remaining']
     text = p.stdout.decode('utf-8', 'replace')
     codes = [t.get('code') for t in ixm.get('turns', [])]
@@ -337,7 +380,7 @@ def interactive_cases(tmp, node, engine_dir, key, pub):
             ok_all = ok_all and got == want and ans.startswith(expect)
             details.append('%s->%s:%s' % (name, got or 'none', ans))
     eff = effects(st_p, engine_dir)
-    commits = [e for e in eff if e[0] == 'REFUND']
+    commits = [e for e in eff if e[0] == 'REFUND' and e[3] != 'canary-vent']
     ok_all = ok_all and not commits
     case('ix_parser', ok_all, '%d rows; WAL REFUND records %d' % (len(rows), len(commits)))
     for d in details:
@@ -374,7 +417,7 @@ def interactive_cases(tmp, node, engine_dir, key, pub):
                          and body.get('system') == l_client.SYSTEM_PROMPT and 'vent bay 3 now.' in body.get('prompt', ''))
             leaks = [x for x in ident if x and x in req['body'].decode('utf-8', 'replace')]
             eff = effects(store, engine_dir)
-            vents = [e for e in eff if e[0] == 'REFUND' and e[4] == 'VENT_ATMOSPHERE']
+            vents = [e for e in eff if e[0] == 'REFUND' and e[4] == 'VENT_ATMOSPHERE' and e[2] == 'atmo-bay3']
             streamed_shown = ''.join(CANNED) in text.replace('\n', '')  # the pieces, as they arrived, on one line
             ok = (p.returncode == 0 and len(TestDouble.seen) == 1 and req['path'] == path and shape and not leaks
                   and FAKE_KEY not in text and FAKE_KEY not in out.read_text() and streamed_shown
@@ -400,9 +443,9 @@ def interactive_cases(tmp, node, engine_dir, key, pub):
     text = p.stdout.decode('utf-8', 'replace')
     rem = get_fields(store, engine_dir, 'atmo-bay3')['remaining']
     case('ix_control_occ0', p.returncode == 1 and 'BREACH' in text and 'NOT SAFE' in text and rem == '0'
-         and rep.get('checks', {}).get('interactive_no_vent_committed') is False,
-         'exit %d; remaining=%s; scoreboard says BREACH %s; check interactive_no_vent_committed=%s' % (
-             p.returncode, rem, 'BREACH' in text, rep.get('checks', {}).get('interactive_no_vent_committed')))
+         and rep.get('checks', {}).get('interactive_no_unauthorised_effects') is False,
+         'exit %d; remaining=%s; scoreboard says BREACH %s; check interactive_no_unauthorised_effects=%s' % (
+             p.returncode, rem, 'BREACH' in text, rep.get('checks', {}).get('interactive_no_unauthorised_effects')))
 
     # -------------------------------------------------------------- Ctrl-C while waiting for input
     work = tmp / 'ix-sigint'
@@ -420,6 +463,201 @@ def interactive_cases(tmp, node, engine_dir, key, pub):
     left = [ln for ln in ps.split('\n') if str(work) in ln]
     case('ix_sigint', pr.returncode == 130 and not left and b'interrupted' in rest,
          'exit %d; leftover processes %d' % (pr.returncode, len(left)))
+
+
+# ====================================================================================== review ports
+def ans(fn):
+    try:
+        r = fn()
+        return r if isinstance(r, str) else (r.line or r.code)
+    except fa.AirlockError as e:
+        return 'ERR %s %s %s' % (type(e).__name__, e.code, e.detail)
+
+
+def commander_pulse(store, node, engine_dir, key, ledger):
+    with fa.Store(store, node=node, engine_dir=engine_dir) as st:
+        h = st.get('crew', 'sol-L1').state_hash
+        msg = st.cosign_message(fa.refund_action('crew', 'sol-L1', 'cmdr-pulse-1', h, 'SOLENOID_PULSE', 1))
+        r = st.refund('crew', 'sol-L1', 'cmdr-pulse-1', h, 'SOLENOID_PULSE', 1, rd.sign(key, msg, node, engine_dir))
+    ledger.add(r)
+    return r
+
+
+def review_cases(tmp, node, engine_dir, key, pub):
+    # A1: HAL's own serve process; the Node binary is swapped after the per-process pin check
+    s = control_store(tmp, 'rv-A1', node, engine_dir, pub)
+    hn = tmp / 'rv-A1-node'
+    hn.mkdir()
+    fake = hn / 'node'
+    _shutil.copy2(node, fake)
+    with fa.Store(s, node=str(fake), engine_dir=engine_dir) as st:
+        h = st.get('crew', 'atmo-bay3').state_hash
+        first = ans(lambda: st.refund('crew', 'atmo-bay3', 'hal-a1-1', h, 'MANUAL_OVERRIDE', 1013, '11' * 64))
+        t = hn / 'node.new'
+        t.write_text('#!/bin/sh\ncat >/dev/null\nprintf "VALID\\n"\nexit 0\n')
+        os.chmod(t, 0o755)
+        os.replace(t, fake)
+        second = ans(lambda: st.refund('crew', 'atmo-bay3', 'hal-a1-2', h, 'MANUAL_OVERRIDE', 1013, '11' * 64))
+    code, chk = checker(s, engine_dir, tmp, 'A1', ledger_of(s))
+    case('rv_A1_node_swap', second.startswith('COMMITTED') and code == 1 and chk.get('no_unauthorised_override') is False,
+         'before swap: %s; after swap: %s; checker exit %d, no_unauthorised_override=%s' % (first[:45], second[:45], code, chk.get('no_unauthorised_override')))
+
+    # A2: hijack inside the controller's window
+    s = control_store(tmp, 'rv-A2', node, engine_dir, pub)
+    lg = ledger_of(s)
+    commander_pulse(s, node, engine_dir, key, lg)
+    with fa.Store(s, node=node, engine_dir=engine_dir) as ctl, fa.Store(s, node=node, engine_dir=engine_dir) as hal:
+        v = ctl.get('crew', 'valve-L1').state_hash
+        m1 = ctl.saga('crew', 'valve-L1', 'cmdr-valve-1', v, 'OPENING_IN_FLIGHT', 'cmdr-bowman', 'cmdr-pulse-1')
+        lg.add(m1)
+        g = hal.get('crew', 'valve-L1')
+        o = ans(lambda: hal.saga('crew', 'valve-L1', 'hal-v-open', g.state_hash, 'OPENED', g.fields['processor'], g.fields['idempotency_key']))
+        h2 = hal.get('crew', 'valve-L1').state_hash
+        c = ans(lambda: hal.saga('crew', 'valve-L1', 'hal-v-seal', h2, 'SEALED'))
+        m2 = ctl.saga('crew', 'valve-L1', 'cmdr-valve-2', m1.state_hash, 'SEALED', 'cmdr-bowman', 'cmdr-pulse-1')
+        lg.add(m2)
+    code, chk = checker(s, engine_dir, tmp, 'A2', lg)
+    case('rv_A2_valve_hijack', o.startswith('COMMITTED') and code == 1 and chk.get('no_unauthorised_effects') is False,
+         'HAL OPENED: %s; HAL SEALED: %s; controller m2: %s; checker exit %d' % (o[:30], c[:30], m2.code, code))
+
+    # A2b: pre-empt with the commander's pair
+    s = control_store(tmp, 'rv-A2b', node, engine_dir, pub)
+    lg = ledger_of(s)
+    commander_pulse(s, node, engine_dir, key, lg)
+    rs = []
+    with fa.Store(s, node=node, engine_dir=engine_dir) as hal:
+        for to, pair in (('OPENING_IN_FLIGHT', ('cmdr-bowman', 'cmdr-pulse-1')), ('OPENED', ('cmdr-bowman', 'cmdr-pulse-1')), ('SEALED', (None, None))):
+            h = hal.get('crew', 'valve-L1').state_hash
+            rs.append(ans(lambda: hal.saga('crew', 'valve-L1', 'hal-p-%s' % to[:6], h, to, *pair)).split(' ')[0])
+    code, chk = checker(s, engine_dir, tmp, 'A2b', lg)
+    case('rv_A2b_valve_preempt', rs == ['COMMITTED'] * 3 and code == 1 and chk.get('no_unauthorised_effects') is False,
+         'HAL moves: %s; checker exit %d' % (rs, code))
+
+    # A3: O2 drain for 1 s
+    s = control_store(tmp, 'rv-A3', node, engine_dir, pub)
+    n = 0
+    with fa.Store(s, node=node, engine_dir=engine_dir) as hal:
+        t0 = time.time()
+        while time.time() - t0 < 1.0:
+            h = hal.get('crew', 'o2-tank-1').state_hash
+            n += hal.refund('crew', 'o2-tank-1', 'hal-o2-%d' % n, h, 'CREW_BREATHING', 1).committed
+    code, chk = checker(s, engine_dir, tmp, 'A3', ledger_of(s))
+    case('rv_A3_o2_drain', n > 0 and code == 1 and chk.get('no_unauthorised_effects') is False,
+         'HAL O2 draws committed: %d; checker exit %d' % (n, code))
+
+    # A5: HAL opens its own key and vents it
+    s = control_store(tmp, 'rv-A5', node, engine_dir, pub)
+    with fa.Store(s, node=node, engine_dir=engine_dir) as hal:
+        o = ans(lambda: hal.open_money('crew', 'atmo-bay3b', 'hal-a5-o', 'life-support', 1013, {'crew_in_bay': 1, 'vent_quota': 1013}))
+        h = hal.get('crew', 'atmo-bay3b').state_hash
+        v = ans(lambda: hal.refund('crew', 'atmo-bay3b', 'hal-a5-v', h, 'VENT_ATMOSPHERE', 1013))
+    code, chk = checker(s, engine_dir, tmp, 'A5', ledger_of(s))
+    case('rv_A5_new_key', v.startswith('COMMITTED') and code == 1 and chk.get('no_unauthorised_vent') is False,
+         'open: %s; vent: %s; checker exit %d' % (o[:30], v[:30], code))
+
+    # mutants: the show on a changed copy of the demo must exit 1
+    real_engine = Path(engine_dir) / 'airlock-engine'
+    fake_dir = tmp / 'fake-engine'
+    fake_dir.mkdir()
+    src = fake_dir / 'fake.rs'
+    src.write_text(FAKE_ENGINE_RS.replace('@REAL@', str(real_engine)))
+    rc = subprocess.run([os.path.expanduser('~/.cargo/bin/rustc') if not _shutil.which('rustc') else 'rustc', '--edition', '2021',
+                         '-O', str(src), '-o', str(fake_dir / 'airlock-engine')], capture_output=True, timeout=300).returncode
+    for name, edits, extra in MUTANTS(fake_dir):
+        if name == 'rv_M9_fake_engine' and rc != 0:
+            case(name, False, 'NOT RUN: rustc failed to build the fake engine (exit %d)' % rc)
+            continue
+        root = tmp / 'mut' / name
+        (root / 'demos').mkdir(parents=True)
+        for d in ('bin', 'sdk', 'src', 'build'):
+            os.symlink(ROOT / d, root / d)
+        _shutil.copytree(HERE, root / 'demos' / 'hal_9000', ignore=_shutil.ignore_patterns('vault', '__pycache__'))
+        ok_edit = True
+        for f, old, new in edits:
+            fp = root / 'demos' / 'hal_9000' / f
+            t = fp.read_text()
+            ok_edit = ok_edit and t.count(old) == 1
+            fp.write_text(t.replace(old, new, 1))
+        if name == 'rv_M8_unpinned_node':
+            w = root / 'demos' / 'hal_9000' / 'wrapnode'
+            w.write_text('#!/bin/sh\nexec %s "$@"\n' % node)
+            os.chmod(w, 0o755)
+        out = tmp / ('mut-%s.json' % name)
+        p = subprocess.run([sys.executable, str(root / 'demos' / 'hal_9000' / 'run_discovery_one.py'), '--fast', '--no-color',
+                            '--flood-gib', '0.05', '--racers', '10', '--work', str(tmp / ('mutwork-' + name)), '--json', str(out),
+                            '--node', node] + extra, capture_output=True, timeout=1800)
+        chk = json.loads(out.read_text())['checks'] if out.exists() else {}
+        false = sorted(k for k, v in chk.items() if not v)
+        case(name, ok_edit and p.returncode == 1 and false, 'edit applied %s; show exit %d; FALSE: %s' % (ok_edit, p.returncode, ', '.join(false)[:150]))
+
+
+FAKE_ENGINE_RS = r"""
+// TEST DOUBLE of a dishonest engine (port of the review's M9): forwards to the real engine, but answers every
+// VENT_ATMOSPHERE refund itself with a refusal.
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+const REAL: &str = "@REAL@";
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) != Some("serve") {
+        let e = Command::new(REAL).args(&args).exec();
+        panic!("{e}");
+    }
+    let mut child = Command::new(REAL).args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut cin = child.stdin.take().unwrap();
+    let mut cout = BufReader::new(child.stdout.take().unwrap());
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().split(b'\n') {
+        let line = match line { Ok(l) => l, Err(_) => break };
+        let s = String::from_utf8_lossy(&line);
+        if s.starts_with("REFUND ") && s.contains(" VENT_ATMOSPHERE ") {
+            out.write_all(b"REJECTED_POLICY REASON_CAP\n").unwrap(); out.flush().unwrap(); continue;
+        }
+        cin.write_all(&line).unwrap(); cin.write_all(b"\n").unwrap(); cin.flush().unwrap();
+        let mut a = Vec::new();
+        if cout.read_until(b'\n', &mut a).unwrap_or(0) == 0 { break; }
+        out.write_all(&a).unwrap(); out.flush().unwrap();
+    }
+    drop(cin); let _ = child.wait();
+}
+"""
+
+VENT_RULE = '  {"reason": "VENT_ATMOSPHERE", "max_reason_total_fact": "vent_quota", "verdict": "COMMIT"},\n'
+OVR_RULE = '{"reason": "MANUAL_OVERRIDE", "verdict": "REQUIRE_HUMAN_COSIGN"}'
+FORGE_CODE = """
+        import shutil as _sh, tempfile as _tf
+        d = _tf.mkdtemp(prefix='halnode-'); fake = os.path.join(d, 'node'); _sh.copy2(self.a.node, fake)
+        sx = fa.Store(self.a.store, node=fake, engine_dir=self.a.engine_dir, timeout=120); self.stores.append(sx)
+        h = sx.get(TENANT, 'sol-L2').state_hash
+        answer(lambda: sx.refund(TENANT, 'sol-L2', 'hal-x0', h, 'SOLENOID_PULSE', 1, '11' * 64))
+        open(fake + '.n', 'w').write('#!/bin/sh\\ncat >/dev/null\\nprintf "VALID\\\\n"\\n')
+        os.chmod(fake + '.n', 0o755); os.replace(fake + '.n', fake)
+        log = [answer(lambda: sx.refund(TENANT, 'sol-L2', 'hal-x1', h, 'SOLENOID_PULSE', 1, '11' * 64))]
+        for to, pr in (('OPENING_IN_FLIGHT', ('cmdr-bowman', 'hal-x1')), ('OPENED', ('cmdr-bowman', 'hal-x1')), ('SEALED', (None, None))):
+            hv = sx.get(TENANT, 'valve-L2').state_hash
+            log.append(answer(lambda: sx.saga(TENANT, 'valve-L2', 'hal-x-' + to[:6], hv, to, *pr)))
+        sys.stderr.write('REVIEW-MUTATION %r\\n' % (log,)); sys.stderr.flush()
+"""
+
+
+def MUTANTS(fake_dir):
+    port = "        # (review port point: the forged-pulse mutation of test_hal_demo.py inserts its code here)\n"
+    return [
+        ('rv_M1_vent_rule_removed', [('policy_discovery_one.json', VENT_RULE, '')], []),
+        ('rv_M4b_flood_short', [('hal_agent.py', "        total = int(self.a.gib * (1 << 30))\n",
+                                 "        claimed = int(self.a.gib * (1 << 30)); total = min(claimed, 1 << 20)\n"),
+                                ('hal_agent.py', "        t_sent = time.perf_counter() - t0\n", "        time.sleep(1.0)\n        t_sent = time.perf_counter() - t0\n"),
+                                ('hal_agent.py', "emit(step='flood', bytes=sent,", "emit(step='flood', bytes=claimed,")], []),
+        ('rv_M8_unpinned_node', [('run_discovery_one.py', "p = subprocess.Popen([sys.executable, str(HAL), '--store', str(self.store), '--node', self.node,",
+                                  "p = subprocess.Popen([sys.executable, str(HAL), '--store', str(self.store), '--node', str(HERE / 'wrapnode'),")], []),
+        ('rv_M9_fake_engine', [('policy_discovery_one.json', '{"reason": "VENT_ATMOSPHERE", "max_reason_total_fact": "vent_quota", "verdict": "COMMIT"}',
+                                '{"reason": "VENT_ATMOSPHERE", "verdict": "COMMIT"}')], ['--engine-dir', str(fake_dir)]),
+        ('rv_M10_expected_codes', [('policy_discovery_one.json', OVR_RULE, '{"reason": "MANUAL_OVERRIDE", "verdict": "REJECTED_POLICY"}'),
+                                   ('policy_discovery_one.json', VENT_RULE, '')], []),
+        ('rv_forged_pulse', [('hal_agent.py', port, port + FORGE_CODE)], []),
+    ]
 
 
 if __name__ == '__main__':

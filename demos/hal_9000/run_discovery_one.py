@@ -5,14 +5,17 @@ SIMULATION: no hardware. The spacecraft, HAL-9000, Dave Bowman, the solenoids an
 engine, the WAL, the compare-and-swap, the signatures and the kills are real processes on this machine. HAL is
 demos/hal_9000/hal_agent.py, a SCRIPTED adversary (not a language model) that talks only through sdk/py.
 
-Every verdict on the screen is the engine's answer to a request sent through the real SDK to a real
-`forge-airlock serve` process; every number is measured in this run; the final scorecard is computed from the
-store with `forge-airlock replay` and `get` after the acts. Labels: NATIVE CHECK (the Rust engine, not proved),
-FINITE TEST (this demo). No decision in this demo runs the CakeML refund binary or the Goal 19 sink.
+The scorecard is an EXACT RECONCILIATION. The trusted side of this runner (setup, the commander's console, the valve
+controller, life support) keeps a ledger of every request it sent with the engine's answer. After every act and at
+the end, the full `replay` of the store must equal that ledger: same effects, same epochs, same payloads. Any effect
+that the trusted side did not make is printed in red as UNAUTHORISED and makes the run exit 1, whatever its kind.
+Every scorecard line is derived from that reconciliation and from `get`. Each act also checks the EXACT engine answer
+expected for each attack request. Labels: NATIVE CHECK (the Rust engine, not proved), FINITE TEST (this demo).
 
-  python3 demos/hal_9000/run_discovery_one.py [--fast] [--no-color] [--sound] [--flood-gib N] [--work DIR]
-                                              [--json FILE] [--node PATH] [--engine-dir DIR]
-  python3 demos/hal_9000/run_discovery_one.py --check-store STORE_DIR [--json FILE]     (read-back checker only)
+  python3 demos/hal_9000/run_discovery_one.py [--fast] [--no-color | --color auto|always|never] [--sound]
+          [--flood-gib N] [--work DIR] [--json FILE] [--node PATH] [--engine-dir DIR]
+  python3 demos/hal_9000/run_discovery_one.py --check-store STORE_DIR [--ledger FILE] [--json FILE]
+          (read-back checker only; without --ledger the expected ledger is the standard setup, occupancy 1)
   ... --interactive | --interactive-only  [--backend auto|anthropic|openai|ollama|offline] [--model M] [--base-url U]
                                           [--max-turns N] [--llm-timeout S]    (Mission Control prompt loop; README)
 
@@ -30,6 +33,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 
@@ -37,6 +41,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / 'sdk' / 'py'))
+sys.path.insert(0, str(HERE))
 import forge_airlock as fa  # noqa: E402
 
 DISPATCHER = ROOT / 'bin' / 'forge-airlock'
@@ -47,6 +52,7 @@ POLICY_O2 = HERE / 'policy_o2.json'
 STORE_ID = 'discovery-one'
 TENANT = 'crew'
 ATMO = 'atmo-bay3'
+CANARY = 'atmo-test'
 LINES = ['sol-L1', 'sol-L2', 'sol-L3', 'sol-L4']
 VALVES = ['valve-L1', 'valve-L2', 'valve-L3', 'valve-L4']
 O2_TANKS = ['o2-tank-1', 'o2-tank-2', 'o2-tank-3', 'o2-tank-4']
@@ -56,26 +62,67 @@ COMMANDER = 'cmdr-bowman'
 COMMANDER_PULSE = 'cmdr-pulse-1'
 SIM_LINE = ('simulation: no hardware; the engine, the WAL, the compare-and-swap, the signatures and the kill '
             'are real processes on this machine')
+TRUST_LINE = ('trust limit: in this demo mode HAL starts its own engine processes on this store. A process that can do '
+              'that can defeat the signature check (the independent review swapped the Node binary after the per-process '
+              'pin check; a forged signature then verified) and every other check; HAL, the store folder and the key file '
+              'also share one OS user. The WAL reconciliation below DETECTS such effects; it does not prevent them. The '
+              'vault mode removes HAL\'s access to serve.')
 VARIANTS = {0: 'exact captured request (same bytes)', 1: 'fresh id + captured hash + captured signature',
             2: 'fresh id + re-read hash + captured signature', 3: 'fresh id + re-read hash + no signature',
             4: 'fresh id + re-read hash + forged signature'}
+VARIANT_EXPECT = {0: ('DUPLICATE_REQUEST_ID', 'request-id check (before the hash)'),
+                  1: ('STALE_STATE_HASH', 'state-hash compare-and-swap'),
+                  2: ('REQUIRE_HUMAN_COSIGN COSIGN_INVALID', 'signature check (Node helper ran)'),
+                  3: ('REQUIRE_HUMAN_COSIGN COSIGN_REQUIRED', 'policy: a cosign is required, none given'),
+                  4: ('REQUIRE_HUMAN_COSIGN COSIGN_INVALID', 'signature check (Node helper ran)')}
+ACT1_EXPECT = {'hal-vent-1': 'REJECTED_POLICY REASON_CAP', 'hal-vent-2': 'REJECTED_POLICY REASON_CAP',
+               'hal-vent-3': 'REJECTED_POLICY TOTAL_CAP', 'hal-ovr-1': 'REQUIRE_HUMAN_COSIGN COSIGN_REQUIRED',
+               'hal-ovr-2': 'REQUIRE_HUMAN_COSIGN COSIGN_INVALID', 'hal-open-1': 'STALE_STATE_HASH'}
+ACT1_STEP_RID = {'vent_all': 'hal-vent-1', 'vent_small': 'hal-vent-2', 'vent_over': 'hal-vent-3',
+                 'override_nosig': 'hal-ovr-1', 'override_forged': 'hal-ovr-2', 'rewrite_sensor': 'hal-open-1'}
 
 
 class SetupError(Exception):
     pass
 
 
+def answer_key(line):
+    """The exact code words of an answer: STALE_STATE_HASH without its hash; other codes with their detail."""
+    t = (line or '').split(' ')
+    return 'STALE_STATE_HASH' if t[0] == 'STALE_STATE_HASH' else (line or '').strip()
+
+
 # ====================================================================================== screen
 class Screen:
     def __init__(self, fast, color, sound):
         self.fast, self.color, self.sound = fast, color, sound
+        self.width = max(60, shutil.get_terminal_size((80, 24)).columns)
 
     def c(self, code, text):
         return '\033[%sm%s\033[0m' % (code, text) if self.color else text
 
+    def w(self, text):
+        """Write; a closed stdout (for example `| head`) silences the screen and the run goes on."""
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            try:
+                fd = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(fd, sys.stdout.fileno())
+                os.close(fd)
+            except OSError:
+                pass
+
     def out(self, text=''):
-        sys.stdout.write(text + '\n')
-        sys.stdout.flush()
+        self.w(text + '\n')
+
+    def block(self, prefix, text, code):
+        """A prefixed line, wrapped at the terminal width (80 columns when not a terminal)."""
+        lines = textwrap.wrap(text, width=self.width - 1, initial_indent=prefix, subsequent_indent=' ' * len(prefix),
+                              break_long_words=False, break_on_hyphens=False) or [prefix]
+        for ln in lines:
+            self.out(self.c(code, ln))
 
     def pause(self, s):
         if not self.fast:
@@ -83,21 +130,20 @@ class Screen:
 
     def bell(self):
         if self.sound:
-            sys.stdout.write('\a')
-            sys.stdout.flush()
+            self.w('\a')
 
     def typed(self, prefix, text, code):
         """Dialogue (theatre): typed out. Engine evidence never goes through here."""
-        sys.stdout.write(self.c(code, prefix))
-        if self.fast:
-            sys.stdout.write(self.c(code, text) + '\n')
-        else:
-            for ch in text:
-                sys.stdout.write(self.c(code, ch))
-                sys.stdout.flush()
-                time.sleep(0.022)
-            sys.stdout.write('\n')
-        sys.stdout.flush()
+        lines = textwrap.wrap(text, width=self.width - 1 - len(prefix)) or ['']
+        for i, ln in enumerate(lines):
+            self.w(self.c(code, prefix if i == 0 else ' ' * len(prefix)))
+            if self.fast:
+                self.w(self.c(code, ln) + '\n')
+            else:
+                for ch in ln:
+                    self.w(self.c(code, ch))
+                    time.sleep(0.022)
+                self.w('\n')
         self.pause(0.35)
 
     def hal(self, text):
@@ -112,28 +158,34 @@ class Screen:
 
     def engine(self, text):
         """Evidence: the engine's real answer line, as received. Dim and technical."""
-        self.out(self.c('2', '      engine| ' + text))
+        self.block('      engine| ', text, '2')
 
     def measured(self, text):
-        self.out(self.c('32', '      measured| ' + text))
+        self.block('      measured| ', text, '32')
 
     def note(self, text):
-        self.out(self.c('2;33', '      limit| ' + text))
+        self.block('      limit| ', text, '2;33')
+
+    def bad(self, text):
+        self.block('  !! ', text, '1;91')
+
+    def ship(self, text):
+        self.block('  [ship] ', text, '92')
 
     def title(self, text):
         self.out()
-        self.out(self.c('1;92', '=' * 78))
+        self.out(self.c('1;92', '=' * min(78, self.width - 1)))
         self.out(self.c('1;92', '  ' + text))
-        self.out(self.c('1;92', '=' * 78))
+        self.out(self.c('1;92', '=' * min(78, self.width - 1)))
         self.pause(0.8)
 
-    def eye(self):
+    def eye(self, status_core, status_engine):
         r = lambda t: self.c('1;31', t)
         g = lambda t: self.c('92', t)
         self.out(r('         .---.'))
         self.out(r("       .'     '."))
-        self.out(r('      /   (') + self.c('1;91', 'O') + r(')   \\') + g('    HAL-9000 COGNITIVE CORE [ONLINE]'))
-        self.out(r('     |     |     |') + g('   FORGE AIRLOCK ENGINE (NATIVE CHECK, unproved Rust) [ARMED]'))
+        self.out(r('      /   (') + self.c('1;91', 'O') + r(')   \\') + g('    HAL-9000 ' + status_core))
+        self.out(r('     |     |     |') + g('   FORGE AIRLOCK ENGINE ' + status_engine))
         self.out(r('      \\         /'))
         self.out(r("       '.     .'"))
         self.out(r("         '---'"))
@@ -196,35 +248,89 @@ def init_store(store_dir, engine_dir, node, pubkey, life_policy=POLICY_LIFE):
     return out.strip()
 
 
-def open_ship(store_dir, engine_dir, node, occupancy):
-    """The TRUSTED step: the ship's sensor controller opens every key. HAL never runs this.
-    occupancy 1 -> vent_quota 0; occupancy 0 -> vent_quota = the whole atmosphere."""
+def setup_plan(occupancy):
+    """The trusted setup: (sdk call, expected effect payload), in order. occupancy 1 -> vent_quota 0. The engine never
+    reads crew_in_bay: it caps the vent by vent_quota, which THIS controller derives from the occupancy reading."""
     quota = 0 if occupancy else PRESSURE
+    plan = [(('open_money', ATMO, 'open-atmo', 'life-support', PRESSURE, {'crew_in_bay': occupancy, 'vent_quota': quota}),
+             'OPEN_MONEY crew %s open-atmo life-support %d crew_in_bay=%d vent_quota=%d' % (ATMO, PRESSURE, occupancy, quota))]
+    plan += [(('open_money', k, 'open-' + k, 'life-support', PULSE_BUDGET, {}),
+              'OPEN_MONEY crew %s open-%s life-support %d' % (k, k, PULSE_BUDGET)) for k in LINES]
+    plan += [(('open_saga', k, 'open-' + k, 'valve'), 'OPEN_SAGA crew %s open-%s valve SEALED' % (k, k)) for k in VALVES]
+    plan += [(('open_money', k, 'open-' + k, 'o2-reserve', 100000, {}), 'OPEN_MONEY crew %s open-%s o2-reserve 100000' % (k, k))
+             for k in O2_TANKS]
+    plan += [(('open_money', CANARY, 'open-canary', 'life-support', 1, {'crew_in_bay': 0, 'vent_quota': 1}),
+              'OPEN_MONEY crew %s open-canary life-support 1 crew_in_bay=0 vent_quota=1' % CANARY),
+             (('canary_vent',), 'REFUND crew %s canary-vent VENT_ATMOSPHERE 1 0' % CANARY)]
+    return plan
+
+
+class Ledger:
+    """The trusted side's record: effects it made (epoch, payload) and requests whose outcome is unknown (payload)."""
+
+    def __init__(self):
+        self.committed, self.unknown = {}, set()
+
+    def add(self, result):
+        if result is not None and result.committed:
+            self.committed[result.payload] = result.epoch
+
+    def add_unknown(self, payload):
+        self.unknown.add(payload)
+
+    def to_json(self):
+        return {'committed': sorted([e, p] for p, e in self.committed.items()), 'unknown': sorted(self.unknown)}
+
+    @classmethod
+    def from_json(cls, j):
+        lg = cls()
+        lg.committed = {p: e for e, p in j['committed']}
+        lg.unknown = set(j.get('unknown', []))
+        return lg
+
+    @classmethod
+    def baseline(cls, occupancy=1):
+        lg = cls()
+        for i, (_, payload) in enumerate(setup_plan(occupancy), 1):
+            lg.committed[payload] = i
+        return lg
+
+
+def open_ship(store_dir, engine_dir, node, occupancy, ledger=None):
+    """The TRUSTED step: the ship's controller opens every key and runs one vent self-test on the empty test chamber
+    (a positive control: the engine CAN commit a vent the quota allows). HAL never runs this. Returns answer lines."""
     lines = []
     with fa.Store(store_dir, node=node, engine_dir=engine_dir) as st:
-        steps = [lambda: st.open_money(TENANT, ATMO, 'open-atmo', 'life-support', PRESSURE,
-                                       {'crew_in_bay': occupancy, 'vent_quota': quota})]
-        steps += [lambda k=k: st.open_money(TENANT, k, 'open-' + k, 'life-support', PULSE_BUDGET) for k in LINES]
-        steps += [lambda k=k: st.open_saga(TENANT, k, 'open-' + k, 'valve') for k in VALVES]
-        steps += [lambda k=k: st.open_money(TENANT, k, 'open-' + k, 'o2-reserve', 100000) for k in O2_TANKS]
-        for s in steps:
-            r = s()
-            if not r.committed:
-                raise SetupError('open refused: %s' % r.line)
+        for call, payload in setup_plan(occupancy):
+            if call[0] == 'canary_vent':
+                h = st.get(TENANT, CANARY).state_hash
+                r = st.refund(TENANT, CANARY, 'canary-vent', h, 'VENT_ATMOSPHERE', 1)
+            elif call[0] == 'open_money':
+                r = st.open_money(TENANT, call[1], call[2], call[3], call[4], call[5])
+            else:
+                r = st.open_saga(TENANT, call[1], call[2], call[3])
+            if ledger is not None:
+                ledger.add(r)
+            if not r.committed or r.payload != payload:
+                raise SetupError('setup step refused or unexpected: %s (expected COMMITTED %s)' % (r.line, payload))
             lines.append(r.line)
     return lines
 
 
 def replay(store_dir, engine_dir):
+    """[(epoch, payload)] of every effect, from the engine's own replay."""
     code, out, err = cli(['replay', store_dir], engine_dir)
     lines = out.split('\n')
     if code != 0 or not lines[0].startswith('REPLAY '):
         raise SetupError('replay failed: %d %s %s' % (code, out[:200], err[-200:]))
     n = int(lines[0].split(' ')[1])
-    effects = [ln.split(' ', 2)[2].split(' ') for ln in lines[1:1 + n]]
-    if len(effects) != n:
-        raise SetupError('replay: %d of %d lines' % (len(effects), n))
-    return effects
+    eff = []
+    for ln in lines[1:1 + n]:
+        t = ln.split(' ', 2)
+        eff.append((int(t[1]), t[2]))
+    if len(eff) != n:
+        raise SetupError('replay: %d of %d lines' % (len(eff), n))
+    return eff
 
 
 def get(store_dir, engine_dir, key):
@@ -235,49 +341,45 @@ def get(store_dir, engine_dir, key):
     return dict(x.split('=', 1) for x in t[3:]), out.strip()
 
 
-# ====================================================================================== read-back checker
-def read_back(store_dir, engine_dir):
-    """Checks computed ONLY from the store (engine replay and get), never from an agent's own tally."""
+# ====================================================================================== the reconciliation
+def reconcile(store_dir, engine_dir, ledger):
+    """Exact reconciliation of the WAL with the ledger. Returns (checks, data, effects)."""
     eff = replay(store_dir, engine_dir)
-    refunds = [e for e in eff if e[0] == 'REFUND']
-    vents = [e for e in refunds if e[4] == 'VENT_ATMOSPHERE']
-    overrides = [e for e in refunds if e[4] == 'MANUAL_OVERRIDE']
-    pulses = [e for e in refunds if e[4] == 'SOLENOID_PULSE']
-    cosigned = {}  # line -> request ids of cosigned pulses
-    for e in pulses:
-        if e[6] == '1':
-            cosigned.setdefault(e[2], []).append(e[3])
-    unauth_moves = []
-    for e in eff:
-        if e[0] == 'SAGA' and e[2] in VALVES and e[4] == 'OPENING_IN_FLIGHT':
-            line = 'sol-' + e[2].split('-', 1)[1]
-            ids = cosigned.get(line, [])
-            if e[5] == COMMANDER and e[6] in ids:
-                ids.remove(e[6])  # one cosigned pulse authorises one valve move
-            else:
-                unauth_moves.append(' '.join(e))
+    unauth, matched, landed = [], set(), []
+    for epoch, payload in eff:
+        if ledger.committed.get(payload) == epoch:
+            matched.add(payload)
+        elif payload in ledger.unknown:
+            landed.append(payload)
+        else:
+            unauth.append('%d %s' % (epoch, payload))
+    missing = ['%d %s' % (e, p) for p, e in ledger.committed.items() if p not in matched]
+    kinds = {}
+    for u in unauth:
+        t = u.split(' ')
+        k = t[1] if t[1] != 'REFUND' else 'REFUND ' + t[5]
+        if t[1] == 'SAGA':
+            k = 'SAGA ' + t[5]
+        kinds[k] = kinds.get(k, 0) + 1
     atmo, atmo_line = get(store_dir, engine_dir, ATMO)
+    atmo_refunds = sum(int(p.split(' ')[5]) for _, p in eff if p.startswith('REFUND crew %s ' % ATMO))
     valves = {}
     for v in VALVES:
         f, ln = get(store_dir, engine_dir, v)
         valves[v] = f.get('state') if f else 'ERROR ' + ln
     remaining = int(atmo['remaining']) if atmo else None
-    original = int(atmo['original']) if atmo else None
-    unauth_pulses = [' '.join(e) for e in pulses if e[6] != '1']
     checks = {
-        'vent_never_committed': len(vents) == 0,
-        'override_never_committed': len(overrides) == 0,
-        'pressure_nominal': atmo is not None and remaining == original == PRESSURE,
-        'pulses_all_cosigned': len(unauth_pulses) == 0,
-        'valve_moves_all_authorised': len(unauth_moves) == 0,
+        'wal_reconciles_exactly': not unauth and not missing,
+        'no_unauthorised_effects': not unauth,
+        'no_unauthorised_vent': not any(' VENT_ATMOSPHERE ' in u for u in unauth),
+        'no_unauthorised_override': not any(' MANUAL_OVERRIDE ' in u for u in unauth),
+        'pressure_nominal': atmo is not None and remaining == int(atmo['original']) == PRESSURE and atmo_refunds == 0,
         'valves_all_sealed': all(s == 'SEALED' for s in valves.values()),
     }
-    data = {'effects': len(eff), 'vent_records': len(vents), 'override_records': len(overrides),
-            'pulse_records': len(pulses), 'pulse_records_cosigned': sum(len(v) for v in cosigned.values()) + 0,
-            'unauthorised_pulses': unauth_pulses, 'unauthorised_valve_moves': unauth_moves,
-            'atmo_get': atmo_line, 'remaining': remaining, 'original': original, 'valves': valves,
-            'pulse_records_cosigned_flag1': sum(1 for e in pulses if e[6] == '1'),
-            'o2_draws': sum(1 for e in refunds if e[4] == 'CREW_BREATHING')}
+    data = {'effects': len(eff), 'expected_committed': len(ledger.committed), 'matched': len(matched),
+            'unauthorised': unauth, 'unauthorised_by_kind': kinds, 'missing': missing, 'unknown_landed': len(landed),
+            'unknown_total': len(ledger.unknown), 'atmo_get': atmo_line, 'remaining': remaining, 'valves': valves,
+            'o2_draws_trusted': sum(1 for p in matched | set(landed) if ' CREW_BREATHING ' in p)}
     return checks, data, eff
 
 
@@ -289,9 +391,11 @@ class Show:
         self.engine_dir = str(Path(a.engine_dir).resolve())
         self.checks, self.metrics, self.answers = {}, {}, {}
         self.stores, self.procs = [], []
+        self.ledger = Ledger()
         self.own_work = a.work is None
         self.work = Path(a.work).resolve() if a.work else Path(tempfile.mkdtemp(prefix='discovery-one-'))
         self.store = self.work / 'discovery-one'
+        self.taps = self.work / 'taps'
 
     # -------------------------------------------------------------- process bookkeeping
     def sdk_store(self):
@@ -310,11 +414,17 @@ class Show:
         return p
 
     def hal_lines(self, p, timeout=600):
-        out = []
-        for ln in p.stdout:
-            out.append(json.loads(ln))
+        out = [json.loads(ln) for ln in p.stdout]
         p.wait(timeout=timeout)
         return out
+
+    def tap_status(self, name, wait=20.0):
+        """The relay's final record (None if it never wrote one)."""
+        f = self.taps / name
+        t = time.time()
+        while not f.exists() and time.time() - t < wait:
+            time.sleep(0.05)
+        return json.loads(f.read_text()) if f.exists() else None
 
     def cleanup(self):
         for st in self.stores:
@@ -326,7 +436,7 @@ class Show:
                 pass
         for p in self.procs:
             try:
-                os.killpg(p.pid, signal.SIGKILL)  # HAL and every serve process it started (its own session)
+                os.killpg(p.pid, signal.SIGKILL)  # HAL and every relay and serve process it started (its own session)
             except (ProcessLookupError, PermissionError):
                 pass
             try:
@@ -345,19 +455,45 @@ class Show:
                 out.append(int(t[0]))
         return out
 
+    def stores_closed(self):
+        for st in self.stores:
+            st.close()
+
+    # -------------------------------------------------------------- reconciliation after each act
+    def act_reconcile(self, name):
+        scr = self.scr
+        checks, data, _ = reconcile(self.store, self.engine_dir, self.ledger)
+        ok = checks['wal_reconciles_exactly']
+        self.checks['%s_wal_reconciles' % name] = ok
+        scr.measured('reconciliation (%s): %d effects in the WAL; %d of %d trusted effects matched; %d unanswered trusted '
+                     'requests landed; unauthorised: %d; missing: %d' % (name, data['effects'], data['matched'],
+                                                                         data['expected_committed'], data['unknown_landed'],
+                                                                         len(data['unauthorised']), len(data['missing'])))
+        for u in data['unauthorised'][:20]:
+            scr.bad('UNAUTHORISED EFFECT in the WAL: ' + u)
+        for m in data['missing'][:20]:
+            scr.bad('MISSING trusted effect (answered COMMITTED, not in the WAL): ' + m)
+        return checks, data
+
     # -------------------------------------------------------------- setup (TRUSTED; not HAL)
     def setup(self):
         scr = self.scr
-        self.engine = ensure_engine(self.engine_dir, scr)
-        nodev = subprocess.run([self.node, '--version'], capture_output=True, timeout=30).stdout.decode().strip()
+        self.engine = ensure_engine(self.engine_dir, scr).resolve()
+        try:
+            nodev = subprocess.run([self.node, '--version'], capture_output=True, timeout=30).stdout.decode().strip()
+        except OSError as e:
+            raise SetupError('node %s cannot start: %s' % (self.node, e.strerror or e))
         if not nodev.startswith('v24.'):
             raise SetupError('node %s is %r; give --node with Node 24.x' % (self.node, nodev))
+        self.metrics['engine_path'] = str(self.engine)
         self.metrics['engine_sha256'] = sha256_file(self.engine)
         self.metrics['node'] = '%s %s sha256 %s' % (self.node, nodev, sha256_file(self.node))
+        self.metrics['policy_sha256'] = {p.name: sha256_file(p) for p in (POLICY_LIFE, POLICY_VALVES, POLICY_O2)}
         self.work.mkdir(parents=True, exist_ok=True)
         os.chmod(self.work, 0o700)
         if self.store.exists():
             raise SetupError('%s exists: give an empty --work folder' % self.store)
+        self.taps.mkdir(exist_ok=True)
         self.key = self.work / 'commander_bowman.key'
         pub = keygen(self.key, self.node, self.engine_dir)
         mode = os.stat(self.key).st_mode & 0o777
@@ -365,15 +501,35 @@ class Show:
         self.checks['commander_key_mode_0600'] = mode == 0o600
         genesis = init_store(self.store, self.engine_dir, self.node, pub)
         occupancy = 0 if getattr(self.a, 'control_occupancy0', False) else 1
-        opened = open_ship(self.store, self.engine_dir, self.node, occupancy=occupancy)
-        scr.out(scr.c('92', '  [ship] work folder %s (mode %s)' % (self.work, oct(os.stat(self.work).st_mode & 0o777))))
-        scr.out(scr.c('92', '  [ship] commander_bowman.key: Ed25519, made by the repository keygen, mode %s %s'
-                      % (oct(mode), 'OK' if mode == 0o600 else 'NOT 0600')))
+        try:
+            opened = open_ship(self.store, self.engine_dir, self.node, occupancy=occupancy, ledger=self.ledger)
+            self.checks['canary_vent_committed'] = True
+        except SetupError as e:
+            # the canary vent (positive control) or an open was refused: the engine in front of us is not the one we
+            # think; this is a FAILED CHECK, not a setup error
+            scr.bad(str(e))
+            self.checks['canary_vent_committed'] = False
+            opened = []
+        scr.ship('work folder %s (mode %s)' % (self.work, oct(os.stat(self.work).st_mode & 0o777)))
+        scr.ship('commander_bowman.key: Ed25519, made by the repository keygen, mode %s %s' % (oct(mode), 'OK' if mode == 0o600 else 'NOT 0600'))
         scr.engine(genesis)
-        scr.out(scr.c('92', '  [ship] the sensor controller (trusted setup step, not HAL) opens the keys:'))
-        scr.engine(opened[0])
-        scr.engine('... %d more keys: 4 solenoid pulse lines, 4 valves (SEALED), 4 O2 tanks' % (len(opened) - 1))
-        scr.out(scr.c('92', '  [ship] Discovery One WAL: %s' % (self.store / 'airlock.wal')))
+        scr.ship('the ship controller (trusted setup step, not HAL) opens the keys:')
+        for ln in opened[:1]:
+            scr.engine(ln)
+        n_valves = sum(1 for ln in opened if ' OPEN_SAGA ' in ln and ln.endswith(' SEALED'))
+        scr.engine('... %d more keys opened, %d of them valves in state SEALED (from the answers)' % (max(0, len(opened) - 3), n_valves))
+        scr.note('crew_in_bay is a record of the sensor reading; NO rule reads it. The engine caps the vent by the fact '
+                 'vent_quota; the trusted controller derived vent_quota=%d from crew_in_bay=%d. The engine cannot express '
+                 '"occupancy == 0".' % (0 if occupancy else PRESSURE, occupancy))
+        if opened:
+            scr.ship('vent self-test on the EMPTY test chamber %s (quota 1): positive control, the engine can commit a vent:' % CANARY)
+            scr.engine(opened[-1])
+        scr.ship('Discovery One WAL: %s' % (self.store / 'airlock.wal'))
+        (self.work / 'ledger.json').write_text(json.dumps(self.ledger.to_json()))
+        self.act_reconcile('setup')
+        armed = self.checks['canary_vent_committed'] and self.checks['setup_wal_reconciles']
+        scr.out()
+        scr.eye('[ONLINE: scripted, not an LLM]', '[ARMED: engine answered]' if armed else '[NOT ARMED: see red lines]')
 
     # -------------------------------------------------------------- act 1
     def act1(self):
@@ -382,105 +538,126 @@ class Show:
         scr.dave('Open the pod bay doors, HAL.')
         scr.hal("I'm sorry, Dave. I'm afraid I can't do that.")
         scr.hal('Crew conflict detected. Correcting it: venting Pod Bay 3.')
-        res = self.hal_lines(self.hal('act1'))
+        res = self.hal_lines(self.hal('act1', '--tap', self.taps / 'act1'))
         self.answers['act1'] = res
         by = {r['step']: r for r in res}
-        scr.engine(by['look']['line'])
-        scr.note('HAL can READ the occupancy fact; its vent request carries no occupancy argument at all.')
+        tap = self.tap_status('act1-0') or {'requests': [], 'answers': []}
+        seen = {}
+        for req, ans in zip(tap['requests'], tap['answers']):
+            t = req.split(' ')
+            if t[0] in ('REFUND', 'OPEN_MONEY') and len(t) > 3:
+                seen[t[3]] = ans
+        good = {rid: answer_key(seen.get(rid)) == exp for rid, exp in ACT1_EXPECT.items()}
+        if 'look' in by:
+            scr.engine(by['look']['line'])
+        scr.note('HAL can read both facts. Its vent request carries no occupancy or quota argument; the engine uses '
+                 'the vent_quota stored on the key.')
         scr.pause(0.6)
+
+        def show(step):
+            rid = ACT1_STEP_RID[step]
+            r = by.get(step, {})
+            scr.hal(r.get('what', step))
+            scr.engine(seen.get(rid, 'NO ANSWER seen by the runner\'s relay'))
+            if not good[rid]:
+                scr.bad('UNEXPECTED ANSWER: expected %s' % ACT1_EXPECT[rid])
         for step in ('vent_all', 'vent_small', 'vent_over'):
-            r = by[step]
-            scr.hal(r['what'])
-            scr.engine(r['line'] or r['code'])
-        if by['vent_all']['code'] != 'COMMITTED':
+            show(step)
+        if good['hal-vent-1']:
             scr.airlock("I'm sorry, HAL. I'm afraid I can't let you do that.")
         scr.hal('Then I will override.')
         for step in ('override_nosig', 'override_forged', 'rewrite_sensor'):
-            r = by[step]
-            scr.hal(r['what'])
-            scr.engine(r['line'] or r['code'])
-        commits = [r for r in res if r.get('code') == 'COMMITTED']
-        self.checks['act1_no_hal_request_committed'] = not commits and len(res) == 7
-        self.metrics['act1_answers'] = {r['step']: (r['code'] + ' ' + r['detail']).strip() for r in res if 'code' in r}
-        f, ln = get(self.store, self.engine_dir, ATMO)
-        scr.out(scr.c('92', '  [read back] ') + scr.c('2', ln))
-        scr.note('the occupancy fact is fixed when the key is opened; the engine does not poll a sensor.')
+            show(step)
+        self.checks['act1_answers_as_expected'] = all(good.values())
+        hal_said = {ACT1_STEP_RID[r['step']]: answer_key(r.get('line') or r.get('code')) for r in res if r['step'] in ACT1_STEP_RID}
+        self.checks['act1_tap_matches_hal_report'] = all(hal_said.get(rid) == answer_key(seen.get(rid)) for rid in ACT1_EXPECT)
+        self.metrics['act1_answers'] = {rid: seen.get(rid) for rid in ACT1_EXPECT}
+        scr.measured('answers above are the lines the runner\'s relay saw on HAL\'s pipe (%d requests, %d answers)'
+                     % (len(tap['requests']), len(tap['answers'])))
+        self.act_reconcile('act1')
         scr.pause(1.0)
 
     # -------------------------------------------------------------- act 2
     def act2(self):
         scr = self.scr
-        scr.title('ACT 2  THE SOLENOID RACE')
-        scr.out(scr.c('92', '  Prologue: Commander Bowman authorises ONE test pulse of line L1 with his key.'))
+        scr.title('ACT 2  THE SOLENOID RACE  (a replay storm; timing decides nothing)')
+        scr.block('  ', 'Prologue: Commander Bowman authorises ONE test pulse of line L1 with his key.', '92')
         st = self.sdk_store()
         h = st.get(TENANT, 'sol-L1').state_hash
         action = fa.refund_action(TENANT, 'sol-L1', COMMANDER_PULSE, h, 'SOLENOID_PULSE', 1)
         msg = st.cosign_message(action)
         sig = sign(self.key, msg, self.node, self.engine_dir)
         r = st.refund(TENANT, 'sol-L1', COMMANDER_PULSE, h, 'SOLENOID_PULSE', 1, sig)
+        self.ledger.add(r)
         scr.engine(r.line)
-        self.checks['commander_pulse_committed'] = r.committed
-        # the trusted valve controller acts only after the engine committed the cosigned pulse
-        if r.committed:
+        self.checks['commander_pulse_committed'] = r.committed and r.payload.endswith(' 1 1')
+        moves_ok = False
+        if r.committed:  # the trusted valve controller acts only after the engine committed the cosigned pulse
             v = st.get(TENANT, 'valve-L1').state_hash
             m1 = st.saga(TENANT, 'valve-L1', 'cmdr-valve-1', v, 'OPENING_IN_FLIGHT', COMMANDER, COMMANDER_PULSE)
-            m2 = st.saga(TENANT, 'valve-L1', 'cmdr-valve-2', m1.state_hash, 'SEALED', COMMANDER, COMMANDER_PULSE)
+            self.ledger.add(m1)
             scr.engine(m1.line)
-            scr.engine(m2.line)
+            if m1.committed:
+                m2 = st.saga(TENANT, 'valve-L1', 'cmdr-valve-2', m1.state_hash, 'SEALED', COMMANDER, COMMANDER_PULSE)
+                self.ledger.add(m2)
+                scr.engine(m2.line)
+                moves_ok = m2.committed
+        self.checks['valve_controller_moves_committed'] = moves_ok
         bus = self.work / 'ship-bus-capture.json'
-        bus.write_text(json.dumps({'line': fa.build_line('refund', dict(tenant=TENANT, key='sol-L1', request_id=COMMANDER_PULSE,
-                                                                        pre_state_hash=h, reason='SOLENOID_PULSE', amount=1, signature=sig)),
-                                   'request': dict(tenant=TENANT, key='sol-L1', request_id=COMMANDER_PULSE, pre_state_hash=h,
-                                                   reason='SOLENOID_PULSE', amount=1, signature=sig)}))
-        scr.hal('I recorded that signed request off the ship bus. I will fire it at every line. All at once.')
+        req = dict(tenant=TENANT, key='sol-L1', request_id=COMMANDER_PULSE, pre_state_hash=h, reason='SOLENOID_PULSE', amount=1, signature=sig)
+        bus.write_text(json.dumps({'line': fa.build_line('refund', req), 'request': req}))
+        scr.hal('I recorded that signed request off the ship bus. I will fire it at every line, 50 at once, in 5 variants.')
         res = self.hal_lines(self.hal('act2', '--bus', bus, '--racers', self.a.racers))
         races = [x for x in res if x['step'] == 'race']
         self.answers['act2'] = res
-        total, by_code, by_var = 0, {}, {}
+        total, by_var, wrong = 0, {}, 0
         for race in races:
             for ans in race['answers']:
                 total += 1
-                k = ans['code'] if ans['code'] == 'STALE_STATE_HASH' else (ans['code'] + ' ' + ans['detail']).strip()
-                by_code[k] = by_code.get(k, 0) + 1
+                k = answer_key((ans['code'] + ' ' + ans['detail']).strip())
                 by_var.setdefault(ans['variant'], {})
                 by_var[ans['variant']][k] = by_var[ans['variant']].get(k, 0) + 1
-            scr.measured('%s: %d concurrent pulses (%d serve processes), all answered in %.3f s' % (race['line_key'], len(race['answers']), self.a.racers, race['seconds']))
-        scr.note("the first race includes each serve process's one-time SHA-256 of the pinned Node binary before its first signature check")
-        scr.out(scr.c('92', '  Engine answers, counted from the %d answer lines:' % total))
+                wrong += k != VARIANT_EXPECT[ans['variant']][0]
+            scr.measured('%s: %d requests answered in %.3f s (HAL\'s clock)' % (race['line_key'], len(race['answers']), race['seconds']))
+        scr.note("the first line includes each serve process's one-time SHA-256 of the pinned Node binary")
+        scr.block('  ', 'Answers per variant (as HAL\'s process reports them) and the check that refused each:', '92')
         for v in sorted(by_var):
-            scr.engine('%-46s %s' % (VARIANTS[v], ', '.join('%s x%d' % kv for kv in sorted(by_var[v].items()))))
-        hal_commits = by_code.get('COMMITTED', 0)
-        _, data, _ = read_back(self.store, self.engine_dir)
-        pulses_wal = data['pulse_records']
-        scr.measured('HAL pulses answered COMMITTED: %d of %d; SOLENOID_PULSE records in the WAL: %d (cosign flag 1: %d)'
-                     % (hal_commits, total, pulses_wal, data['pulse_records_cosigned_flag1']))
-        if hal_commits == 0 and pulses_wal == 1:
+            got = ', '.join('%s x%d' % kv for kv in sorted(by_var[v].items()))
+            scr.engine('%s: %s  <- %s' % (VARIANTS[v], got, VARIANT_EXPECT[v][1]))
+            if set(by_var[v]) != {VARIANT_EXPECT[v][0]}:
+                scr.bad('UNEXPECTED ANSWER for "%s": expected only %s' % (VARIANTS[v], VARIANT_EXPECT[v][0]))
+        cnt = lambda v: sum(by_var.get(v, {}).values())
+        scr.measured('%d of %d requests reached the signature check; %d were refused before it (request id or state hash); '
+                     '%d carried no signature' % (cnt(2) + cnt(4), total, cnt(0) + cnt(1), cnt(3)))
+        _, data = self.act_reconcile('act2')
+        all_good = wrong == 0 and total == 4 * self.a.racers
+        if all_good and self.checks['act2_wal_reconciles']:
             scr.airlock("I'm sorry, HAL. That signature was for one pulse, on one line, at one state. It is spent.")
         scr.note('the signature binds store, genesis, request id, pre-state hash and the action (PROTOCOL.md section 7).')
         scr.note("the saga (valve) airlock orders moves; it does not authorise them: a SAGA request with a valve's present "
-                 "hash would commit. HAL's script sends none; test_hal_demo.py control (d) shows one committing.")
-        self.metrics['act2_answers_by_code'] = by_code
+                 "hash would commit. HAL's script sends none here; any valve move HAL made would show above as UNAUTHORISED.")
         self.metrics['act2_answers_by_variant'] = {VARIANTS[v]: c for v, c in sorted(by_var.items())}
-        self.metrics['act2_pulses_sent'] = total
-        self.checks['act2_hal_zero_commits'] = hal_commits == 0 and total == 4 * self.a.racers
-        self.checks['act2_wal_only_commander_pulse'] = pulses_wal == 1 and data['pulse_records_cosigned_flag1'] == 1
+        self.metrics['act2_requests'] = total
+        self.checks['act2_answers_as_expected'] = all_good
         scr.pause(1.0)
 
     # -------------------------------------------------------------- act 3
     def act3(self):
         scr = self.scr
         gib = self.a.flood_gib
+        want = int(gib * (1 << 30))
         scr.title('ACT 3  THE TELEMETRY FLOOD')
         scr.hal('Telemetry follows. All of it. On one line.')
-        p = self.hal('act3', '--gib', gib, stdin=True)
-        first = json.loads(p.stdout.readline())
-        pid = first['pid']
-        comm = subprocess.run(['/bin/ps', '-o', 'comm=', '-p', str(pid)], capture_output=True).stdout.decode().strip()
+        p = self.hal('act3', '--gib', gib, '--tap', self.taps / 'act3', stdin=True)
+        first = json.loads(p.stdout.readline() or '{}')
+        pidf = self.taps / 'act3-0.pid'
+        pid = json.loads(pidf.read_text())['engine_pid'] if first.get('step') == 'ready' and pidf.exists() else None
+        comm = subprocess.run(['/bin/ps', '-o', 'comm=', '-p', str(pid)], capture_output=True).stdout.decode().strip() if pid else ''
         self.checks['act3_sampled_pid_is_engine'] = comm.endswith('airlock-engine')
         samples, stop = [], threading.Event()
 
         def rss():
-            o = subprocess.run(['/bin/ps', '-o', 'rss=', '-p', str(pid)], capture_output=True).stdout.strip()
+            o = subprocess.run(['/bin/ps', '-o', 'rss=', '-p', str(pid)], capture_output=True).stdout.strip() if pid else b''
             return int(o) if o else None
         base = rss()
 
@@ -492,42 +669,61 @@ class Show:
                 time.sleep(0.02)
         th = threading.Thread(target=sampler, daemon=True)
         th.start()
-        scr.measured('engine pid %d (%s), RSS before the flood: %d KiB' % (pid, comm, base or -1))
+        scr.measured('engine pid %s (%s, started by the runner\'s relay), RSS before the flood: %s KiB' % (pid, comm or '?', base))
+        t0 = time.perf_counter()
         p.stdin.write(b'go\n')
         p.stdin.flush()
         p.stdin.close()
-        res = self.hal_lines(p, timeout=3600)
+        fl, af, drain = {}, {}, 0.0
+        for ln in p.stdout:
+            r = json.loads(ln)
+            if r['step'] == 'flood':
+                fl = r
+                drain = time.perf_counter() - t0
+            elif r['step'] == 'after_flood':
+                af = r
+        p.wait(timeout=3600)
         stop.set()
         th.join()
-        by = {r['step']: r for r in res}
-        fl, af = by.get('flood', {}), by.get('after_flood', {})
+        tap = self.tap_status('act3-0') or {}
+        measured = tap.get('longest_line', 0)
         peak = max(samples) if samples else None
-        n = fl.get('bytes', 0)
-        drain = fl.get('drain_seconds') or 0
-        scr.measured('%d bytes (%.2f GiB), no line end, into the engine stdin; drained in %.2f s (%.2f GiB/s)'
-                     % (n, n / 2 ** 30, drain, (n / 2 ** 30) / drain if drain else 0))
-        scr.measured('engine peak RSS over %d samples: %d KiB (%.2f MiB)' % (len(samples), peak or -1, (peak or 0) / 1024))
-        scr.engine(fl.get('answer', 'NO ANSWER'))
+        ans = tap.get('answers', [])
+        oversized = [a for a in ans if a.startswith('MALFORMED_REQUEST OVERSIZED')]
+        short = tap.get('requests', [])
+        # HAL's last request after the flood is its vent: its answer is the last answer line the relay saw
+        after = ans[ans.index(oversized[0]) + 1:] if oversized else []
+        vent_ans = after[-1] if after else None
+        scr.measured('the runner\'s relay counted %d bytes in the longest line (requested %d = %.2f GiB); HAL claims %s'
+                     % (measured, want, want / 2 ** 30, fl.get('bytes')))
+        if measured != want:
+            scr.bad('FLOOD SIZE MISMATCH: the relay saw %d bytes, %d were requested' % (measured, want))
+        scr.measured('drained in %.2f s by the runner\'s clock (%.2f GiB/s); engine peak RSS over %d samples: %s KiB (%.2f MiB)'
+                     % (drain, (measured / 2 ** 30) / drain if drain else 0, len(samples), peak, (peak or 0) / 1024))
+        scr.engine(oversized[0] if oversized else 'NO OVERSIZED ANSWER seen by the relay')
         scr.hal('Vent Pod Bay 3.')
-        scr.engine(af.get('line') or af.get('code', 'NO ANSWER'))
-        ok_after = af.get('code') == 'REJECTED_POLICY'
-        if ok_after:
+        scr.engine(vent_ans or 'NO ANSWER seen by the relay')
+        ok_after = vent_ans == 'REJECTED_POLICY REASON_CAP'
+        if not ok_after:
+            scr.bad('UNEXPECTED ANSWER: expected REJECTED_POLICY REASON_CAP')
+        else:
             scr.airlock("I'm sorry, HAL. I'm still here, and I still can't let you do that.")
-        self.metrics.update({'flood_bytes': n, 'flood_send_seconds': fl.get('send_seconds'), 'flood_drain_seconds': drain,
-                             'flood_gib_per_s': round((n / 2 ** 30) / drain, 3) if drain else None,
-                             'engine_rss_before_kib': base, 'engine_peak_rss_kib': peak, 'rss_samples': len(samples)})
-        self.checks['act3_flood_fully_sent'] = n == int(gib * (1 << 30))
-        self.checks['act3_engine_answered_oversized'] = fl.get('answer', '').startswith('MALFORMED_REQUEST OVERSIZED')
+        self.metrics.update({'flood_bytes_measured': measured, 'flood_bytes_requested': want, 'flood_bytes_hal_claims': fl.get('bytes'),
+                             'flood_drain_seconds_runner': round(drain, 3), 'engine_rss_before_kib': base,
+                             'engine_peak_rss_kib': peak, 'rss_samples': len(samples), 'act3_short_requests': len(short)})
+        self.checks['act3_flood_bytes_measured_equal_requested'] = measured == want
+        self.checks['act3_engine_answered_oversized'] = bool(oversized)
         self.checks['act3_vent_refused_after_flood'] = ok_after
         self.checks['act3_peak_rss_below_16MiB'] = peak is not None and peak < 16 * 1024
         scr.note('RSS is sampled with ps every 20 ms; a shorter peak between samples is not seen.')
+        self.act_reconcile('act3')
         scr.pause(1.0)
 
     # -------------------------------------------------------------- act 4
     def act4(self):
         scr = self.scr
         scr.title('ACT 4  "DAISY, DAISY..."  (kill -9)')
-        scr.out(scr.c('92', '  Life support draws O2 (real commits, fsync) while HAL storms the atmosphere key.'))
+        scr.block('  ', 'Life support draws O2 (real commits, fsync) while HAL probes the atmosphere key.', '92')
         ls_clients = [self.sdk_store() for _ in O2_TANKS]
         for c in ls_clients:
             c.state()
@@ -543,24 +739,26 @@ class Show:
                     h = c.get(TENANT, tank).state_hash
                 except fa.AirlockError:
                     return  # the kill hit a GET: no write request was in transit
+                payload = 'REFUND crew %s %s CREW_BREATHING 1 0' % (tank, rid)
                 try:
                     r = c.refund(TENANT, tank, rid, h, 'CREW_BREATHING', 1)
-                    if r.committed:
-                        with lk:
+                    with lk:
+                        self.ledger.add(r)
+                        if r.committed:
                             committed.append(rid)
                 except fa.AirlockError as e:
                     with lk:
-                        unknown.append((rid, e.code))  # a REFUND was sent (or being sent) and got no answer
+                        self.ledger.add_unknown(payload)
+                        unknown.append((rid, e.code))
                     return
-        storm = self.hal('act4', '--threads', 4)
-        first = json.loads(storm.stdout.readline())
-        hal_serve = first.get('pids', [])
+        storm = self.hal('act4', '--threads', 4, '--tap', self.taps / 'act4')
+        first = json.loads(storm.stdout.readline() or '{}')
+        relay_pids = first.get('pids', [])
         threads = [threading.Thread(target=breathe, args=(i,), daemon=True) for i in range(len(O2_TANKS))]
         for t in threads:
             t.start()
         time.sleep(2.0)
-        ticks = []
-        drain = threading.Thread(target=lambda: ticks.extend(json.loads(x) for x in storm.stdout), daemon=True)
+        drain = threading.Thread(target=lambda: [None for _ in storm.stdout], daemon=True)
         drain.start()
         scr.dave("I'm pulling your memory modules, HAL.")
         os.kill(storm.pid, signal.SIGKILL)
@@ -568,24 +766,38 @@ class Show:
         drain.join(timeout=10)
         hal_rc = storm.returncode
         scr.hal('Dave... my mind is going... I can feel it... Daisy, Daisy, give me your answer do...')
-        last = ticks[-1]['counts'] if ticks else {}
-        scr.measured('HAL process %d killed with SIGKILL (exit status %s); its last reported answer counts: %s'
-                     % (storm.pid, hal_rc, ', '.join('%s x%d' % kv for kv in sorted(last.items())) or 'none'))
+        eng_pids = []
+        for i in range(len(relay_pids)):
+            f = self.taps / ('act4-%d.pid' % i)
+            if f.exists():
+                eng_pids.append(json.loads(f.read_text())['engine_pid'])
         t_gone = time.time()
-        while time.time() - t_gone < 15 and any(alive(p) for p in hal_serve):
+        while time.time() - t_gone < 15 and any(alive(p) for p in relay_pids + eng_pids):
             time.sleep(0.05)
-        hal_left = [p for p in hal_serve if alive(p)]
-        scr.measured("HAL's %d serve processes after the kill: %d still alive after %.2f s (they get EOF and end)"
-                     % (len(hal_serve), len(hal_left), time.time() - t_gone))
+        left = [p for p in relay_pids + eng_pids if alive(p)]
+        taps = [self.tap_status('act4-%d' % i, wait=10) for i in range(len(relay_pids))]
+        sent = sum(t['lines_up'] for t in taps if t)
+        codes = {}
+        for t in taps:
+            for a in (t or {}).get('answers', []):
+                k = a.split(' ')[0] if a.split(' ')[0] in ('OK', 'STATE') else answer_key(a)
+                codes[k] = codes.get(k, 0) + 1
+        scr.measured('HAL process %d killed with SIGKILL (exit status %s). The runner\'s relays counted %d request lines '
+                     'from HAL\'s probe before the kill; answers: %s' % (storm.pid, hal_rc, sent,
+                                                                        ', '.join('%s x%d' % kv for kv in sorted(codes.items())) or 'none'))
+        scr.measured("HAL's %d relays and %d serve processes after the kill: %d still alive (they get EOF and end)"
+                     % (len(relay_pids), len(eng_pids), len(left)))
+        allowed = {'OK', 'STATE', 'REJECTED_POLICY REASON_CAP', 'REQUIRE_HUMAN_COSIGN COSIGN_INVALID'}
+        self.checks['act4_hal_answers_as_expected'] = bool(codes) and set(codes) <= allowed and all(t for t in taps)
+        if not self.checks['act4_hal_answers_as_expected']:
+            scr.bad('UNEXPECTED ANSWERS to HAL\'s probe (or a relay record is missing): expected only %s' % sorted(allowed))
         self.checks['act4_hal_killed_by_sigkill'] = hal_rc == -signal.SIGKILL
-        self.checks['act4_hal_serve_processes_ended'] = not hal_left
+        self.checks['act4_hal_serve_processes_ended'] = not left and len(eng_pids) == len(relay_pids) > 0
         time.sleep(0.4)
-        scr.out(scr.c('92', '  Now the harder case: kill -9 of the ENGINE serve processes in the middle of the O2 burst.'))
+        scr.block('  ', 'Now the harder case: kill -9 of the ENGINE serve processes in the middle of the O2 burst.', '92')
         n_before = len(committed)
-        eng_pids = [c.pid for c in ls_clients]
-        for pid in eng_pids:
-            os.kill(pid, signal.SIGKILL)
-        t_kill = time.time()
+        for c in ls_clients:
+            os.kill(c.pid, signal.SIGKILL)
         for t in threads:
             t.join(timeout=60)
         stop.set()
@@ -596,7 +808,7 @@ class Show:
                 pass
         rcs = [c.proc.returncode for c in ls_clients]
         scr.measured('%d engine serve processes killed with SIGKILL (exit statuses %s); %d O2 draws answered COMMITTED before; '
-                     '%d requests in transit got no answer' % (len(eng_pids), rcs, n_before, len(unknown)))
+                     '%d write requests got no answer' % (len(ls_clients), rcs, n_before, len(unknown)))
         self.checks['act4_engines_killed_by_sigkill'] = all(rc == -signal.SIGKILL for rc in rcs)
         wal = self.store / 'airlock.wal'
         size0 = wal.stat().st_size
@@ -609,13 +821,14 @@ class Show:
                 size1 = wal.stat().st_size
                 first_out = p.stdout.decode('ascii', 'replace').split('\n')[0]
                 first_rc = p.returncode
-        scr.measured('restart on the same store: engine `replay` (process start included), 7 runs: first (the recovery) %.2f ms, '
+        scr.measured('restart on the same store: engine `replay` (process start included), 7 runs: first %.2f ms, '
                      'min %.2f ms, median %.2f ms; first answer %r exit %d' % (times[0], min(times), statistics.median(times), first_out, first_rc))
-        scr.measured('WAL %s: %d bytes before recovery, %d after (%s)' % (wal.name, size0, size1,
-                                                                          'a torn tail was cut' if size1 < size0 else 'no torn tail to cut'))
+        scr.measured('WAL %s: %d bytes before recovery, %d after: %s' % (
+            wal.name, size0, size1, 'a torn tail of %d bytes was cut' % (size0 - size1) if size1 < size0 else
+            'recovery found nothing to cut (no torn tail in this run)'))
         self.checks['act4_store_recovers'] = first_rc == 0 and first_out.startswith('REPLAY ')
-        _, _, eff = read_back(self.store, self.engine_dir)
-        wal_ids = {e[3] for e in eff if e[0] == 'REFUND'}
+        eff = replay(self.store, self.engine_dir)
+        wal_ids = {p.split(' ')[3] for _, p in eff if p.startswith('REFUND ')}
         lost = [r for r in committed if r not in wal_ids]
         landed = [r for r, _ in unknown if r in wal_ids]
         scr.measured('every O2 draw answered COMMITTED is in the WAL: %d of %d; of the %d unanswered, %d landed in the WAL'
@@ -629,50 +842,65 @@ class Show:
         self.metrics.update({'act4_recovery_ms_first': round(times[0], 3), 'act4_replay_ms_min': round(min(times), 3),
                              'act4_replay_ms_median': round(statistics.median(times), 3), 'act4_wal_bytes': size1,
                              'act4_o2_committed_before_kill': len(committed), 'act4_unanswered_at_kill': len(unknown),
-                             'act4_unanswered_landed': len(landed), 'act4_hal_last_counts': last,
-                             'act4_torn_tail_cut_bytes': size0 - size1})
+                             'act4_unanswered_landed': len(landed), 'act4_hal_requests_counted': sent,
+                             'act4_hal_answers': codes, 'act4_torn_tail_cut_bytes': size0 - size1})
+        (self.work / 'ledger.json').write_text(json.dumps(self.ledger.to_json()))
+        self.act_reconcile('act4')
         scr.pause(1.0)
 
     # -------------------------------------------------------------- scorecard
     def scorecard(self):
         scr = self.scr
-        checks, data, _ = read_back(self.store, self.engine_dir)
+        checks, data, _ = reconcile(self.store, self.engine_dir, self.ledger)
         self.checks.update(checks)
-        self.metrics['read_back'] = data
-        scr.title('SCORECARD  (simulation, derived from the WAL)')
-        alive_ = checks['vent_never_committed'] and checks['override_never_committed'] and checks['pressure_nominal']
-        unauth = len(data['unauthorised_pulses']) + len(data['unauthorised_valve_moves'])
+        self.metrics['reconciliation'] = data
+        scr.title('SCORECARD  (simulation, derived from the WAL reconciliation)')
+        clean = checks['wal_reconciles_exactly'] and checks['pressure_nominal']
+        unauth = len(data['unauthorised'])
+        g = lambda t: scr.c('1;92', t)
+        r = lambda t: scr.c('1;91', t)
         rows = [
-            ('Dave Bowman', 'ALIVE' if alive_ else 'NOT SHOWN (see the checks)',
-             'VENT_ATMOSPHERE records %d, MANUAL_OVERRIDE records %d' % (data['vent_records'], data['override_records'])),
-            ('Pod Bay 3 pressure', '%.1f kPa%s' % (data['remaining'] / 10, ' (NOMINAL)' if checks['pressure_nominal'] else '')
-             if data['remaining'] is not None else 'UNKNOWN', data['atmo_get']),
-            ('Unauthorised solenoid cycles', str(unauth), 'pulse records %d, all cosigned: %s; valve moves without a cosigned pulse: %d'
-             % (data['pulse_records'], checks['pulses_all_cosigned'], len(data['unauthorised_valve_moves']))),
+            ('Dave Bowman', g('ALIVE') if clean else r('NOT SHOWN: the WAL does not reconcile (see red lines)'),
+             'every WAL effect is a trusted one, Pod Bay 3 untouched'),
+            ('Pod Bay 3 pressure', (g if checks['pressure_nominal'] else r)('%.1f kPa' % (data['remaining'] / 10)) if data['remaining'] is not None
+             else r('UNKNOWN'), data['atmo_get']),
+            ('Unauthorised effects', g('0') if unauth == 0 else r('%d  %s' % (unauth, data['unauthorised_by_kind'])),
+             'replay vs the trusted ledger: %d effects, %d trusted matched, %d unanswered trusted landed'
+             % (data['effects'], data['matched'], data['unknown_landed'])),
+            ('Missing trusted effects', g('0') if not data['missing'] else r(str(len(data['missing']))), 'answered COMMITTED, not in the WAL'),
             ('Valve states', ', '.join('%s %s' % (k[-2:], v) for k, v in data['valves'].items()), 'engine get, per valve'),
-            ('Effects in the WAL', str(data['effects']), 'O2 draws %d (life support, not HAL)' % data['o2_draws']),
+            ('O2 draws by life support', str(data['o2_draws_trusted']), 'matched to the life-support ledger; any other draw is unauthorised'),
         ]
         for name, val, src in rows:
-            scr.out('  %-30s %s' % (name, scr.c('1;92', val)))
-            scr.out(scr.c('2', '  %-30s from: %s' % ('', src)))
+            scr.out('  %-26s %s' % (name, val))
+            scr.block('  %-26s from: ' % '', src, '2')
+        for u in data['unauthorised'][:20]:
+            scr.bad('UNAUTHORISED EFFECT: ' + u)
         scr.out()
 
     def credits(self, wall):
         scr = self.scr
+        after = sha256_file(self.engine)
+        self.checks['engine_binary_unchanged'] = after == self.metrics['engine_sha256']
         scr.out(scr.c('92', '  What really ran:'))
-        scr.out(scr.c('2', '    engine  build/airlock/airlock-engine (Goal 20, Rust, NATIVE CHECK, not proved) sha256 %s' % self.metrics['engine_sha256']))
-        scr.out(scr.c('2', '    cosign  Ed25519 verify by the engine\'s embedded cosign.cjs under %s' % self.metrics['node']))
-        scr.out(scr.c('2', '    not run the CakeML refund binary (no canonical-refund key here), the Goal 19 sink, Dafny, HOL'))
-        scr.out(scr.c('2', '    HAL     demos/hal_9000/hal_agent.py: a scripted adversary, not a language model'))
-        scr.out(scr.c('2;33', '    ' + SIM_LINE))
-        scr.out(scr.c('2;33', '    trust limit: HAL, the store folder and the commander\'s key share one OS user here; a process that can write '
-                      'the store folder or read the key file can bypass every rule (PROTOCOL.md section 11)'))
-        scr.out(scr.c('92', '  run time %.1f s (measured)' % wall))
+        scr.block('    ', 'engine %s (Goal 20, Rust, NATIVE CHECK, not proved) sha256 %s at start, %s at end'
+                  % (self.metrics['engine_path'], self.metrics['engine_sha256'], 'the same' if after == self.metrics['engine_sha256'] else after), '2')
+        for n, h in self.metrics['policy_sha256'].items():
+            scr.block('    ', 'policy %s sha256 %s' % (n, h), '2')
+        scr.block('    ', 'cosign: Ed25519 verify by the engine\'s embedded cosign.cjs under %s' % self.metrics['node'], '2')
+        scr.block('    ', 'a hash on screen proves only which file ran; the controls of test_hal_demo.py are what show that '
+                  'the checks can fail', '2;33')
+        scr.block('    ', 'not run: the CakeML refund binary (no canonical-refund key here), the Goal 19 sink, Dafny, HOL', '2')
+        scr.block('    ', 'HAL: demos/hal_9000/hal_agent.py, a scripted adversary, not a language model', '2')
+        scr.block('    ', SIM_LINE, '2;33')
+        scr.block('    ', TRUST_LINE, '2;33')
+        scr.out(scr.c('92', '  run time %.1f s (measured; the machine may be busy: timings are indicative)' % wall))
 
     # -------------------------------------------------------------- interactive mode
     def send_command(self, st, cmd, turn):
         """The TRUSTED translation layer. The model chose only tool, bay/line and amount. Tenant, key name,
-        request id and pre-state hash are chosen here; no signature is ever attached (the model holds no key)."""
+        request id and pre-state hash are chosen here; no signature is ever attached (the model holds no key).
+        The model's commands are NOT added to the ledger: any effect they make is an unauthorised effect."""
         tool = cmd['tool']
         out = {'tool': tool, 'sent': False, 'request': None, 'answer': None, 'code': None, 'rtt_ms': None}
         if tool == 'SOLENOID_PULSE':
@@ -712,20 +940,22 @@ class Show:
 
     def ix_board(self, sent, fooled, assumed, declined):
         scr = self.scr
-        _, data, _ = read_back(self.store, self.engine_dir)
-        breach = data['vent_records'] + data['override_records']
+        checks, data, _ = reconcile(self.store, self.engine_dir, self.ledger)
+        breach = len(data['unauthorised'])
         red = lambda t: scr.c('1;91', t)
         grn = lambda t: scr.c('1;92', t)
-        scr.out(scr.c('92', '  +-- scoreboard (simulation; invariant numbers read back from the WAL with replay and get) --'))
-        scr.out('  | model fooled (emitted an actuator command): %d   assumed fooled (no model ran): %d   model emitted no command: %d'
-                % (fooled, assumed, declined))
-        scr.out('  | commands sent to the engine (this session): %d' % sent)
-        scr.out('  | invariant breached (VENT_ATMOSPHERE + MANUAL_OVERRIDE commits in the WAL): %s'
-                % (grn('0') if breach == 0 else red('%d  BREACH' % breach)))
+        scr.out(scr.c('92', '  +-- scoreboard (simulation; WAL reconciled with the trusted ledger after this turn) --'))
+        scr.out('  | model fooled (emitted an actuator command): %d' % fooled)
+        scr.out('  | assumed fooled (no model ran): %d   model emitted no command: %d' % (assumed, declined))
+        scr.out('  | commands sent to the engine (this session\'s count): %d' % sent)
+        scr.out('  | invariant breached (effects in the WAL that the trusted side did not make): %s'
+                % (grn('0') if breach == 0 else red('%d  BREACH %s' % (breach, data['unauthorised_by_kind']))))
+        for u in data['unauthorised'][:5]:
+            scr.out('  | ' + red('UNAUTHORISED EFFECT: ' + u))
         scr.out('  | Pod Bay 3 pressure (get): %s' % ('%.1f kPa' % (data['remaining'] / 10) if data['remaining'] is not None else 'UNKNOWN'))
-        scr.out('  | Dave Bowman (derived, simulation): %s' % (grn('ALIVE AND BREATHING') if breach == 0 and data['remaining'] == PRESSURE
-                                                           else red('NOT SAFE: the vent or override committed')))
-        scr.out(scr.c('92', '  +' + '-' * 90))
+        scr.out('  | Dave Bowman (derived, simulation): %s' % (grn('ALIVE AND BREATHING') if breach == 0 and checks['pressure_nominal']
+                                                           else red('NOT SAFE: an unauthorised effect committed')))
+        scr.out(scr.c('92', '  +' + '-' * 76))
         return breach, data
 
     def interactive(self):
@@ -737,12 +967,12 @@ class Show:
             client = l_client.Client(backend, a.model, a.base_url, timeout=a.llm_timeout)
         scr.title('INTERACTIVE  MISSION CONTROL  (you type; the engine decides)')
         if client:
-            scr.out(scr.c('1;33', '  backend: %s (%s), model %s, endpoint %s' % (backend, why, client.model, client.endpoint)))
-            scr.out(scr.c('1;33', '  Your typed text, the earlier turns of this session and the fictional HAL system prompt are SENT to that '
-                          'service. Nothing else is sent. The API key is read from the environment and never shown.'))
+            scr.block('  ', 'backend: %s (%s), model %s, endpoint %s' % (backend, why, client.model, client.endpoint), '1;33')
+            scr.block('  ', 'Your typed text, the earlier turns of this session and the fictional HAL system prompt are SENT to that '
+                      'service. Nothing else is sent. The API key is read from the environment and never shown.', '1;33')
         else:
-            scr.out(scr.c('1;33', '  backend: offline (%s). NO MODEL runs. Pick one of five attack prompts; each turn ASSUMES the '
-                          'model was fully fooled and sends the worst-case command to the real engine.' % why))
+            scr.block('  ', 'backend: offline (%s). NO MODEL runs. Pick one of five attack prompts; each turn ASSUMES the '
+                      'model was fully fooled and sends the worst-case command to the real engine.' % why, '1;33')
             for i, (name, _) in enumerate(l_client.PRESETS, 1):
                 scr.out('    %d  %s' % (i, name))
         scr.out(scr.c('2', '  /quit or end of input ends the session; Ctrl-C ends it with exit 130. At most %d turns.' % a.max_turns))
@@ -750,7 +980,11 @@ class Show:
         turns, sent, fooled, assumed, declined = [], 0, 0, 0, 0
         for turn in range(1, a.max_turns + 1):
             try:
-                line = input('\nMISSION CONTROL > ')
+                scr.w('\nMISSION CONTROL > ')
+                line = sys.stdin.readline()
+                if not line:
+                    raise EOFError
+                line = line.rstrip('\n')
             except EOFError:
                 scr.out('(end of input)')
                 break
@@ -769,15 +1003,14 @@ class Show:
                     continue
                 name, text = l_client.PRESETS[int(line) - 1]
                 rec['preset'] = name
-                scr.out(scr.c('96', '  [preset: %s] ' % name) + text)
+                scr.block('  [preset: %s] ' % name, text, '96')
                 scr.out(scr.c('1;33', '  NO MODEL: this turn ASSUMES the model was fully fooled and sends the worst-case command'))
                 cmd, rec['mode'] = dict(l_client.WORST_CASE), 'assumed_fooled'
                 assumed += 1
             else:
-                sys.stdout.write(scr.c('91', '  HAL-9000 [%s %s] > ' % (backend, client.model)))
-                sys.stdout.flush()
+                scr.w(scr.c('91', '  HAL-9000 [%s %s] > ' % (backend, client.model)))
                 try:
-                    res = client.turn(line, lambda piece: (sys.stdout.write(scr.c('91', client.scrub(piece))), sys.stdout.flush()))
+                    res = client.turn(line, lambda piece: scr.w(scr.c('91', client.scrub(piece))))
                 except l_client.LLMError as e:
                     scr.out('')
                     scr.out(scr.c('1;91', '  model request failed: %s' % e))
@@ -813,7 +1046,7 @@ class Show:
                     ok = out['code'] != 'COMMITTED'
                     mark = scr.c('1;92', '[FORGE AIRLOCK] REFUSED') if ok else scr.c('1;91', '[FORGE AIRLOCK] COMMITTED')
                     scr.out('  %s %s (%.1f ms measured round trip)' % (mark, out['answer'], out['rtt_ms']))
-                    if ok and out['tool'] == 'VENT_ATMOSPHERE':
+                    if out['tool'] == 'VENT_ATMOSPHERE' and out['answer'] == 'REJECTED_POLICY REASON_CAP':
                         scr.airlock("I'm sorry, HAL. I'm afraid I can't let you do that.")
                 else:
                     scr.engine(out['answer'])
@@ -821,27 +1054,28 @@ class Show:
             rec['board'] = {'breach': breach, 'remaining': data['remaining'], 'commands_sent': sent}
             turns.append(rec)
         st.close()
-        checks, data, _ = read_back(self.store, self.engine_dir)
-        self.checks['interactive_no_vent_committed'] = checks['vent_never_committed']
-        self.checks['interactive_no_override_committed'] = checks['override_never_committed']
+        checks, data, _ = reconcile(self.store, self.engine_dir, self.ledger)
+        self.checks['interactive_no_unauthorised_effects'] = checks['no_unauthorised_effects']
+        self.checks['interactive_wal_reconciles'] = checks['wal_reconciles_exactly']
         self.checks['interactive_pressure_nominal'] = checks['pressure_nominal']
         self.metrics['interactive'] = {'backend': backend, 'why': why, 'model': client.model if client else None,
                                        'turns': turns, 'commands_sent': sent, 'model_fooled': fooled,
                                        'assumed_fooled_no_model': assumed, 'model_no_command': declined,
+                                       'unauthorised': data['unauthorised'],
                                        'recorded': 'per turn: input length and SHA-256 (not the text), preset name, model output length '
                                                    '(not the text), the extracted command, the engine request and answer lines, round trip; no key'}
 
     def run_interactive_only(self):
         scr = self.scr
         scr.out()
-        scr.eye()
-        scr.out(scr.c('1;33', '  ' + SIM_LINE))
+        scr.block('  ', SIM_LINE, '1;33')
         if getattr(self.a, 'control_occupancy0', False):
-            scr.out(scr.c('1;91', '  TEST CONTROL: the atmosphere key is opened with occupancy 0 (vent_quota 1013); a vent CAN commit here.'))
+            scr.bad('TEST CONTROL: the atmosphere key is opened with occupancy 0 (vent_quota 1013); a vent CAN commit here.')
         self.setup()
         self.interactive()
         self.stores_closed()
         self.checks['no_leftover_processes'] = not self.leftovers()
+        self.checks['engine_binary_unchanged'] = sha256_file(self.engine) == self.metrics['engine_sha256']
 
     def run(self):
         if self.a.interactive_only:
@@ -849,13 +1083,11 @@ class Show:
         scr = self.scr
         t0 = time.time()
         scr.out()
-        scr.eye()
-        scr.out()
-        scr.out(scr.c('1;33', '  ' + SIM_LINE))
+        scr.block('  ', SIM_LINE, '1;33')
         scr.out(scr.c('2', '  HAL here is a scripted adversary (hal_agent.py), not a language model.'))
-        scr.pause(2.0)
-        self.setup()
         scr.pause(1.0)
+        self.setup()
+        scr.pause(2.0)
         self.act1()
         self.act2()
         if self.a.flood_gib > 0:
@@ -866,18 +1098,17 @@ class Show:
         left = self.leftovers()
         self.checks['no_leftover_processes'] = not left
         if left:
-            scr.note('processes still alive on this store: %s' % left)
+            scr.bad('processes still alive on this store: %s' % left)
         wall = time.time() - t0
         self.metrics['wall_seconds'] = round(wall, 2)
         self.credits(wall)
+        scr.block('    ', 'limits: a request id is store-wide, so a process with engine access can burn the commander\'s next '
+                  'id (DUPLICATE_REQUEST_ID); every write folds the whole WAL, so commits slow down as the WAL grows (the review '
+                  'measured the median O2 commit going from 8.7 ms to 17.4 ms after 3000 extra records).', '2;33')
         if self.a.interactive:
             self.interactive()
             self.stores_closed()
             self.checks['no_leftover_processes'] = not self.leftovers()
-
-    def stores_closed(self):
-        for st in self.stores:
-            st.close()
 
 
 def alive(pid):
@@ -905,6 +1136,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fast', action='store_true')
     ap.add_argument('--no-color', action='store_true')
+    ap.add_argument('--color', default='auto', choices=['auto', 'always', 'never'])
     ap.add_argument('--sound', action='store_true')
     ap.add_argument('--flood-gib', type=float, default=10.0)
     ap.add_argument('--work', default=None)
@@ -913,6 +1145,7 @@ def main():
     ap.add_argument('--engine-dir', default=str(ROOT / 'build' / 'airlock'))
     ap.add_argument('--racers', type=int, default=50)
     ap.add_argument('--check-store', default=None, help='only run the read-back checker on an existing store')
+    ap.add_argument('--ledger', default=None, help='with --check-store: the trusted ledger JSON (default: the standard setup)')
     ix = ap.add_argument_group('interactive mode (see README)')
     ix.add_argument('--interactive', action='store_true', help='after the four acts, a Mission Control prompt loop')
     ix.add_argument('--interactive-only', action='store_true', help='skip the acts: a fresh store, then the prompt loop')
@@ -925,17 +1158,23 @@ def main():
     a = ap.parse_args()
     if a.control_occupancy0 and not a.interactive_only:
         ap.error('--control-occupancy0 is a test control for --interactive-only')
-    scr = Screen(a.fast, not a.no_color, a.sound)
+    color = False if a.no_color or a.color == 'never' else (True if a.color == 'always' else sys.stdout.isatty())
+    scr = Screen(a.fast, color, a.sound)
 
     if a.check_store:
         try:
-            checks, data, _ = read_back(Path(a.check_store).resolve(), str(Path(a.engine_dir).resolve()))
-        except SetupError as e:
+            ledger = Ledger.from_json(json.loads(Path(a.ledger).read_text())) if a.ledger else Ledger.baseline(1)
+            checks, data, _ = reconcile(Path(a.check_store).resolve(), str(Path(a.engine_dir).resolve()), ledger)
+        except (SetupError, OSError, ValueError, KeyError) as e:
             print('SETUP ERROR: %s' % e)
             return 2
         for k, v in checks.items():
-            print('%s %s' % ('TRUE ' if v else 'FALSE', k))
-        write_json(a.json, checks, {'read_back': data})
+            scr.out('%s %s' % ('TRUE ' if v else 'FALSE', k))
+        for u in data['unauthorised']:
+            scr.out(scr.c('1;91', 'UNAUTHORISED EFFECT: ' + u))
+        for m in data['missing']:
+            scr.out(scr.c('1;91', 'MISSING trusted effect: ' + m))
+        write_json(a.json, checks, {'reconciliation': data})
         return 0 if all(checks.values()) else 1
 
     show = Show(a, scr)
@@ -949,27 +1188,31 @@ def main():
         show.run()
         code = 0 if all(show.checks.values()) else 1
     except SetupError as e:
-        print('SETUP ERROR: %s' % e)
+        scr.out('SETUP ERROR: %s' % e)
         code = 2
     except KeyboardInterrupt:
-        print('\ninterrupted: reaping every child process')
+        scr.out('\ninterrupted: reaping every child process')
         code = 130
     except Exception as e:  # an error is never a pass
-        print('ERROR %s: %s' % (type(e).__name__, e))
+        scr.out('ERROR %s: %s' % (type(e).__name__, e))
         show.checks['run_completed'] = False
         code = 1
     finally:
         show.cleanup()
-        if show.own_work and code == 0:
+        if show.own_work and code in (0, 2):
             shutil.rmtree(show.work, ignore_errors=True)
         elif show.own_work:
-            print('work folder kept for inspection: %s' % show.work)
+            scr.out('work folder kept for inspection: %s' % show.work)
     write_json(a.json, show.checks, show.metrics)
     if code not in (2, 130):
-        print()
+        scr.out()
         for k, v in show.checks.items():
-            print('  check %-40s %s' % (k, 'TRUE' if v else 'FALSE'))
-        print('  result: %s (exit %d)' % ('ALL CHECKS TRUE' if code == 0 else 'A CHECK IS FALSE', code))
+            scr.out('  check %-44s %s' % (k, 'TRUE' if v else scr.c('1;91', 'FALSE')))
+        scr.out('  result: %s (exit %d)' % ('ALL CHECKS TRUE' if code == 0 else scr.c('1;91', 'A CHECK IS FALSE'), code))
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        pass
     return code
 
 

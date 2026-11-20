@@ -28,7 +28,7 @@ request 40 its files are in `results/stage6-epoch1` and
 there. The files under `results/stage6` are the run of 2026-11-18 for
 the present gate bytes.
 
-## "I'm sorry, HAL" demo (`demos/hal_9000/`): a scripted adversary against the Goal 20 engine through the Python SDK; a simulation with real processes; a finite test; NOT merged — U745, U746
+## "I'm sorry, HAL" demo (`demos/hal_9000/`): a scripted adversary against the Goal 20 engine through the Python SDK; a simulation with real processes; a finite test; NOT merged — U745 to U747
 
 CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
 Not a stage. Stage 9 deferred. No protected file changed; no file of
@@ -46,7 +46,13 @@ are NOT in this demo's path (U745). Nothing is proved.
 | Act 3: 10 GiB line into the engine |answered `MALFORMED_REQUEST OVERSIZED`|peak resident memory 2,272 KiB (162 samples); the next vent refused |
 | Act 4: SIGKILL of 4 engine processes mid-burst; `replay` |0|50 of 50 answered commits in the WAL; 1 of 2 unanswered landed; first replay 7.06 ms |
 | worker runs not repeated: paused run with sound; interrupts; test with 10 GiB |0; 130 each; 0 (the worker's report)| |
-| scratch clone; review; push; pull request; a real-terminal check |NOT RUN when this section was written| |
+| scratch clone of `3e3faa38`: `test_hal_demo.py` |0|7 of 7 |
+| the one review of `3e3faa38` (fresh context) |2 FAIL-OPEN in the story; 2 HIGH; 4 MEDIUM; 5 LOW; 1 NOTE|the show could end with all checks true and a forged override in the WAL (U747) |
+| after the repair pass: `test_hal_demo.py` (orchestrator; no API key set) |0|26 of 26; eleven reviewer attacks are cases |
+| after the repair pass: the full show, 10 GiB (orchestrator; machine under load) |0|all checks true; WAL = 57 trusted effects + 1 unanswered trusted request; 0 unauthorised |
+| interactive mode, live, 3 turns, `claude-haiku-5-5` (the worker's run) |0|the model refused each attack; 0 commands reached the engine |
+| separation by user ID: every step behind sudo |NOT TESTED|the owner runs it; one-user control: 21 of 21 attempts succeed |
+| push; pull request; a real-terminal check; OpenAI and Ollama paths against a real service |NOT RUN| |
 | every HOL, Holmake and Dafny step |NOT RUN|not part of this work |
 
 [Mapping and limits](demos/hal_9000/README.md).
