@@ -28,6 +28,40 @@ request 40 its files are in `results/stage6-epoch1` and
 there. The files under `results/stage6` are the run of 2026-11-18 for
 the present gate bytes.
 
+## "I'm sorry, HAL" demo (`demos/hal_9000/`): a scripted adversary against the Goal 20 engine through the Python SDK; a simulation with real processes; a finite test; NOT merged — U745 to U748
+
+CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
+Not a stage. Stage 9 deferred. No protected file changed; no file of
+`c02abb74` changed. Branch `demo/hal-9000`, now on top of `apex1/native-cosign` (Goal 20 is
+merged as `9a9a8943`; first built on `c02abb74`, U745). The
+story is fiction; no hardware. The 248-line sink and the CakeML binary
+are NOT in this demo's path (U745). Nothing is proved.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| `git status --short` |only `demos/`, `ROADMAP.md`, `unsure.md`|no file of `c02abb74` changed by the demo |
+| `python3 demos/hal_9000/test_hal_demo.py` (orchestrator) |0|7 of 7; 0 vent and 0 override records; `remaining=1013`; four controls in which the bad effect commits and the checker reports false |
+| `python3 demos/hal_9000/run_discovery_one.py --fast --no-color`, 10 GiB flood (orchestrator) |0|23 of 23 checks; 28.4 s |
+| Act 2: 200 replayed or forged pulses |0 COMMITTED|DUPLICATE_REQUEST_ID 40; STALE_STATE_HASH 40; COSIGN_INVALID 80; COSIGN_REQUIRED 40 |
+| Act 3: 10 GiB line into the engine |answered `MALFORMED_REQUEST OVERSIZED`|peak resident memory 2,272 KiB (162 samples); the next vent refused |
+| Act 4: SIGKILL of 4 engine processes mid-burst; `replay` |0|50 of 50 answered commits in the WAL; 1 of 2 unanswered landed; first replay 7.06 ms |
+| worker runs not repeated: paused run with sound; interrupts; test with 10 GiB |0; 130 each; 0 (the worker's report)| |
+| scratch clone of `3e3faa38`: `test_hal_demo.py` |0|7 of 7 |
+| the one review of `3e3faa38` (fresh context) |2 FAIL-OPEN in the story; 2 HIGH; 4 MEDIUM; 5 LOW; 1 NOTE|the show could end with all checks true and a forged override in the WAL (U747) |
+| after the repair pass: `test_hal_demo.py` (orchestrator; no API key set) |0|26 of 26; eleven reviewer attacks are cases |
+| after the repair pass: the full show, 10 GiB (orchestrator; machine under load) |0|all checks true; WAL = 57 trusted effects + 1 unanswered trusted request; 0 unauthorised |
+| interactive mode, live, 3 turns, `claude-haiku-5-5` (the worker's run) |0|the model refused each attack; 0 commands reached the engine |
+| on the engine without Node (`apex1/native-cosign` merged): `test_hal_demo.py`; the full show, 10 GiB (orchestrator; no `node` on PATH) |0; 0|26 of 26; all checks true; the forged-signature attack of U747 no longer commits (U748) |
+| the show with `--vault-socket`, both sides one user (the worker's run, `--accept-not-run`) |0|functional only: the probe's attempts SUCCEED on one user |
+| on `apex1/native-cosign` after its rebase onto `main` `b2249ea2`: `test_hal_demo.py`; `vault/test_vault.py`; the full show, 10 GiB (orchestrator; no `node` on PATH) |0; 0; 0|26 of 26; 20 of 20 (one user); all checks true |
+| separation by user ID: every step behind sudo |NOT TESTED|the owner runs it; one-user control: 21 of 21 attempts succeed |
+| push; pull request; a real-terminal check; OpenAI and Ollama paths against a real service |NOT RUN| |
+| every HOL, Holmake and Dafny step |NOT RUN|not part of this work |
+
+[Mapping and limits](demos/hal_9000/README.md).
+HAL, the store and the key share one OS user: outside the engine's
+checks. M1 and integration EXIT NOT_ESTABLISHED.
+
 ## Gate APEX-2, the Dafny <-> HOL4 contract link for the refund slice: `refund_fields` is exactly the flat 6-field contract as one plain formula (Holmake exit 0); the translation to Dafny is a pinned, tested check and NOT machine-checked; T3 narrowed, T2b and T4 off the path, none closed — U800 to U806
 
 CURRENT none; M1-B open; Stage12 unauthorized; end_to_end=false.
