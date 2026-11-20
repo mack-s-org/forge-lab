@@ -28,6 +28,25 @@ request 40 its files are in `results/stage6-epoch1` and
 there. The files under `results/stage6` are the run of 2026-11-18 for
 the present gate bytes.
 
+## "Discovery One" web showcase (`web/`): a Next.js page and a FastAPI backend over the engine without Node; every verdict on the page is the engine's real answer; nothing deployed; NOT merged — U749
+
+CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
+Not a stage. Stage 9 deferred. No protected file changed; third-party
+packages only inside `web/`. Branch `demo/discovery-one-web`. Not pushed.
+Nothing is proved. Nothing is deployed; the backend binds to 127.0.0.1.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| backend: `python -m unittest discover` in `web/backend/tests` (orchestrator; no `node` on PATH) |0|51 tests; 50 concurrent turns give 50 refusals |
+| frontend: `npm run typecheck`; `npm run lint`; `npm run build` (orchestrator) |0; 0; 0|static export |
+| frontend: `node test/browser-check.mjs` against a TEST DOUBLE (orchestrator) |0|79 of 79 checks |
+| page against the real backend, preset mode (the worker's run) |0|real refusals; store reconciled |
+| backend live, 3 turns, `claude-haiku-5-5` (the worker's run) |0|the model refused each attack; no command reached the engine |
+| deployment; Linux build; other browsers; a page run with a real model |NOT RUN| |
+
+[How to run and the threat model](web/README.md).
+M1 and integration EXIT NOT_ESTABLISHED.
+
 ## Goal 21, phase 1 (Apex fix 1): the cosign signature check without Node (`/usr/bin/ssh-keygen -Y verify`); `cosign.cjs` deleted; a finite test; NO new bundle; NOT merged — U750
 
 CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
