@@ -3,7 +3,7 @@
 user, the vault root in a throwaway folder. It shows that the relay, the operator console, the bounded
 connections and the reaping work. It shows NOTHING about separation by user ID (both sides have the same uid).
 
-  python3 demos/hal_9000/vault/test_vault.py [--work DIR] [--node /opt/homebrew/bin/node] [--keep]
+  python3 demos/hal_9000/vault/test_vault.py [--work DIR] [--layout DIR] [--keep]
 
 Exit 0: every case passed. 1: a case failed. Each case prints PASS or FAIL with the measured value.
 """
@@ -47,15 +47,14 @@ def alive(pid):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--work')
-    ap.add_argument('--node', default='/opt/homebrew/bin/node')
     ap.add_argument('--keep', action='store_true')
-    ap.add_argument('--layout', help='an existing vault-style root (bin/app, bin/node24, bin/node/); as made by '
+    ap.add_argument('--layout', help='an existing vault-style root (bin/app with the copied files); as made by '
                                      'setup_vault.sh steps 3-6 but owned by the current user')
     a = ap.parse_args()
     work = Path(a.work).resolve() if a.work else Path(tempfile.mkdtemp(prefix='vault-ft-'))
     if a.layout:
         root = Path(a.layout).resolve()
-        app, a.node = root / 'bin' / 'app', str(root / 'bin' / 'node24')
+        app = root / 'bin' / 'app'
         work.mkdir(parents=True, exist_ok=True)
     else:
         root, app = work / 'vaultroot', ROOT
@@ -69,17 +68,20 @@ def main():
     try:
         sys.path.insert(0, str(HERE.parent))
         import run_discovery_one as rdo  # noqa: E402
-        names = ['STORE_ID', 'TENANT', 'ATMO', 'LINES', 'VALVES', 'O2_TANKS', 'PRESSURE', 'PULSE_BUDGET', 'COMMANDER', 'COMMANDER_PULSE']
+        names = ['STORE_ID', 'TENANT', 'ATMO', 'CANARY', 'LINES', 'VALVES', 'O2_TANKS', 'PRESSURE', 'PULSE_BUDGET', 'COMMANDER', 'COMMANDER_PULSE']
         diff = [n for n in names if getattr(rdo, n) != getattr(vaultd, n)]
         pol = [Path(getattr(rdo, n)).name for n in ('POLICY_LIFE', 'POLICY_VALVES', 'POLICY_O2')]
-        case('mirror: vaultd constants equal run_discovery_one constants', not diff and pol == vaultd.POLICIES,
-             'differ: %s; policies %s' % (diff or 'none', pol))
+        plans = [[p for _, p in m.setup_plan(o)] for m in (rdo, vaultd) for o in (1, 0)]
+        same = plans[0] == plans[2] and plans[1] == plans[3]
+        case('mirror: vaultd constants and setup_plan equal run_discovery_one', not diff and pol == vaultd.POLICIES and same,
+             'differ: %s; policies %s; setup_plan payloads equal for occupancy 1 and 0: %s (%d steps)'
+             % (diff or 'none', pol, same, len(plans[0])))
     except Exception as e:  # the runner is being edited by another worker
         case('mirror: vaultd constants equal run_discovery_one constants', False, 'import failed: %r' % e)
 
     log = open(work / 'vaultd.out', 'wb')
     vd = subprocess.Popen(['/usr/bin/python3', '-I', '-B', str(HERE / 'vaultd.py'), '--root', str(root), '--app', str(app),
-                           '--node', a.node, '--functional-test-same-uid', 'run', '--allow-uid', str(os.getuid()),
+                           '--functional-test-same-uid', 'run', '--allow-uid', str(os.getuid()),
                            '--max-conns', '24'], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
 
     def op(cmd):
@@ -128,7 +130,7 @@ def main():
     rbf = root / 'run' / 'readback.json'
     ok = wait_for(lambda: bus.exists() and rbf.exists() and 'cmdr-valve-2' in rbf.read_text(), 120)
     rb = json.loads(rbf.read_text()) if ok else {}
-    rp = rb.get('replay', '')
+    rp = '\n'.join(p for _, p in rb.get('replay', {}).get('effects', []))
     case('operator `pulse`: cosigned pulse committed, valve L1 OPENING_IN_FLIGHT then SEALED',
          ok and 'REFUND crew sol-L1 cmdr-pulse-1 SOLENOID_PULSE 1 1' in rp and 'SAGA crew valve-L1 cmdr-valve-2 SEALED' in rp,
          'bus capture %s; readback valve-L1: %s' % (bus.exists(), rb.get('get', {}).get('valve-L1', '')[:80]))
@@ -137,6 +139,32 @@ def main():
         with fa.Store('vault:discovery-one', serve_argv=pipe, timeout=60) as s:
             rr = s.raw(cap['line'].encode())
         case('replayed bus capture (same bytes) refused', rr.startswith('DUPLICATE_REQUEST_ID'), rr)
+
+    # 2b. the export alone is enough for the runner's exact reconciliation (no access to the store)
+    def recon(rb):
+        led = {p: e for e, p in rb['ledger']['committed']}
+        unk = set(rb['ledger']['unknown'])
+        eff = [(e, p) for e, p in rb['replay']['effects']]
+        unauth = ['%d %s' % (e, p) for e, p in eff if led.get(p) != e and p not in unk]
+        missing = ['%d %s' % (e, p) for p, e in led.items() if (e, p) not in eff]
+        return unauth, missing, eff
+    rb = json.loads(rbf.read_text())
+    unauth, missing, eff = recon(rb)
+    gets_ok = all(rb['get'][k].startswith('OK ') for k in vaultd.KEYS)
+    st_epoch = int(rb['state'].split(' ')[1]) if rb['state'].startswith('STATE ') else -1
+    steps = [x['step'] for x in rb['log']]
+    case('export: replay reconciles EXACTLY with the vault ledger; get for all %d keys; state epoch = last effect' % len(vaultd.KEYS),
+         rb['replay']['complete'] and not unauth and not missing and gets_ok and eff and st_epoch == eff[-1][0],
+         '%d effects, %d ledger entries, unauthorised %s, missing %s; ledger log steps: setup x%d, pulse x%d, valve x%d'
+         % (len(eff), len(rb['ledger']['committed']), unauth, missing, steps.count('setup'), steps.count('pulse'), steps.count('valve')))
+    seq0 = rb['seq']
+    with fa.Store('vault:discovery-one', serve_argv=pipe, timeout=60) as s:
+        ro = s.open_money('crew', 'hal-key', 'hal-open-1', 'life-support', 5)   # opens are NOT authenticated
+    ok = wait_for(lambda: json.loads(rbf.read_text())['seq'] > seq0 and 'hal-open-1' in rbf.read_text(), 30)
+    unauth, missing, _ = recon(json.loads(rbf.read_text()))
+    case("export: the agent's own (unauthenticated, committed) open shows as UNAUTHORISED in the reconciliation",
+         ro.committed and ok and len(unauth) == 1 and 'OPEN_MONEY crew hal-key hal-open-1' in unauth[0] and not missing,
+         '%s; unauthorised %s' % (ro.line[:60], unauth))
 
     # 3. 20 concurrent connections
     answers, lock = [], threading.Lock()
@@ -206,6 +234,9 @@ def main():
     case('operator `kill-engines`: SIGKILL to every child', ok, [ln for ln in vlog().splitlines() if 'SIGKILL sent' in ln][-1:])
     op('recover')
     ok = wait_for(lambda: 'recover: engine replay' in vlog(), 60)
+    ok_ev = wait_for(lambda: 'recover' in [x['step'] for x in json.loads(rbf.read_text())['log']], 30)
+    ev = [x['step'] for x in json.loads(rbf.read_text())['log'] if x['step'] in ('kill-engines', 'recover')]
+    case('export: kill and recover recorded as vault events', ok_ev and ev == ['kill-engines', 'recover'], ev)
     case('operator `recover`: engine replay exit 0', ok and "exit 0" in [ln for ln in vlog().splitlines() if 'recover:' in ln][-1],
          [ln.split('vaultd', 1)[1] for ln in vlog().splitlines() if 'recover:' in ln][-1:])
 
@@ -231,11 +262,11 @@ def main():
     n_fail = sum(1 for _, ok in RESULTS if not ok)
     print('\n%d of %d cases passed (FUNCTIONAL TEST, NO SEPARATION)' % (len(RESULTS) - n_fail, len(RESULTS)))
     if a.layout:
-        chk = subprocess.run(['/usr/bin/python3', '-I', '-B', str(HERE / 'vaultd.py'), '--root', str(root), '--node', a.node,
+        chk = subprocess.run(['/usr/bin/python3', '-I', '-B', str(HERE / 'vaultd.py'), '--root', str(root),
                               '--functional-test-same-uid', 'check'], capture_output=True, text=True)
-        nl = [ln for ln in chk.stdout.splitlines() if 'vault Node loads' in ln]
-        case('layout: the wrapper Node loads no image outside /System, /usr/lib, R/bin', chk.returncode == 0 and nl and nl[0].startswith('ok'),
-             (nl or ['no line'])[0][:200])
+        nl = [ln for ln in chk.stdout.splitlines() if 'files the vault runs' in ln or 'cosign-info' in ln]
+        case('layout: the copied file set is complete and the engine finds /usr/bin/ssh-keygen trusted',
+             chk.returncode == 0 and len(nl) == 2 and all(x.startswith('ok') for x in nl), [x[:110] for x in nl])
         n_fail = sum(1 for _, ok in RESULTS if not ok)
         print('%d of %d cases passed (FUNCTIONAL TEST, NO SEPARATION)' % (len(RESULTS) - n_fail, len(RESULTS)))
     if not a.keep and not a.work:

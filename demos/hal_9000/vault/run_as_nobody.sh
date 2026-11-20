@@ -45,7 +45,6 @@ PY=$(readlink -f /Library/Developer/CommandLineTools/usr/bin/python3) || die "no
 VR=${FORGE_NOBODY_VAULT:-/Users/Shared/forge_nobody_vault}
 BASE=${FORGE_NOBODY_STAGE_BASE:-/private/tmp}
 NOBODY_UID=$(id -u nobody)
-NODE=/opt/homebrew/bin/node
 STAGED='sdk/py/forge_airlock.py:0444 demos/hal_9000/hal_agent.py:0444 demos/hal_9000/vault/vault_pipe.py:0444
 demos/hal_9000/vault/probe_boundary.py:0444 demos/hal_9000/policy_discovery_one.json:0444 build/airlock/airlock-engine:0555'
 
@@ -96,7 +95,7 @@ case "${1:-}" in
     run install -d -m 0755 "$VR"
     check_stage "$S" || die "fix the folder named above, or set FORGE_NOBODY_VAULT to a reachable folder"
     echo "stage: $S   (terminal 2: sh $0 probe $S)"
-    run "$PY" -I -B "$REPO/demos/hal_9000/vault/vaultd.py" --root "$VR" --app "$REPO" --node "$NODE" --nobody-mode \
+    run "$PY" -I -B "$REPO/demos/hal_9000/vault/vaultd.py" --root "$VR" --app "$REPO" --nobody-mode \
         run --socket "$S/run/vault.sock" --allow-uid "$NOBODY_UID" --allow-uid "$(id -u)"
     ;;
   probe)

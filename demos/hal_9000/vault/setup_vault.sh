@@ -16,19 +16,21 @@
 #     stays clear of both the login window and Apple's own service ids (200..441 on this machine).
 #   * /usr/local/forge_vault             root:wheel 0755  (the parent /usr/local must be root-owned, not writable by others)
 #       bin/                             root:wheel, files 0444/0555: exact copies of the engine and the files it needs,
-#                                        a private Node 24.3.0 bundle, the launcher, and MANIFEST.sha256 (SHA-256 of each)
+#                                        the launcher, and MANIFEST.sha256 (the SHA-256 of each file)
 #       store/                           forge_vault 0700  (the WAL lives here)
 #       keys/                            forge_vault 0700  (commander_bowman.key is made HERE by vaultd, as forge_vault)
 #       run/                             forge_vault 0755  (the socket vault.sock, the log, the public read-back files)
 #     The root is 0755, not 0700: your user must reach run/vault.sock. The secrets are in store/ and keys/ (0700).
 #   * only with --with-sudoers-rule: /etc/sudoers.d/forge_vault (one line, checked with `visudo -c` first).
 #
-# NODE. The engine's cosign check runs Node. Homebrew's Node loads 11 libraries from /opt/homebrew, which YOUR user
-# owns: a process of your user could replace libcrypto and run code as forge_vault inside the cosign check. So this
-# script copies Node AND those libraries into bin/node/ (root-owned) and installs a wrapper bin/node24 that runs the
-# copy with DYLD_LIBRARY_PATH=bin/node/lib and OPENSSL_CONF=bin/node/openssl.cnf (empty; root-owned). The last step
-# (`vaultd.py check`, run as forge_vault) refuses the setup if the copied Node loads any image outside /System,
-# /usr/lib and the vault's bin/. The store pins the SHA-256 of bin/node24 (the wrapper), not of the Node binary.
+# WHAT THE VAULT USER RUNS OR LOADS, and why each must be root-owned with every folder above it not writable by
+# your user: if forge_vault ever runs or loads a file that your user can change, your user runs code as forge_vault.
+#   * the Command Line Tools' Python 3.9 and its standard library (see PYTHON below);
+#   * bin/app: the engine, the dispatcher, the SDK, cosign_tool.py, the three policies, vaultd.py (copies, root-owned);
+#   * /usr/bin/ssh-keygen (the engine's cosign check and the commander's keygen and sign), /bin/sh, /usr/bin/env,
+#     /usr/bin/id (the launcher); their libraries come from /usr/lib and /System (SIP-protected).
+# No Node: the engine checks a cosign with /usr/bin/ssh-keygen (src/airlock/PROTOCOL.md section 7), and this store
+# has no inventory policy. `vaultd.py check` (step 6, as forge_vault, and at every start) verifies each chain.
 #
 # PYTHON. vaultd runs under the Command Line Tools' Python 3.9 (/Library/Developer/CommandLineTools; every folder on
 # its path is root:wheel 0755). Not Xcode's copy: /Applications is root:admin 0775, so an admin user (you) can write
@@ -45,7 +47,7 @@
 #
 # LINUX (not implemented, not tested): `groupadd --system forge_vault; useradd --system --gid forge_vault
 #   --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin forge_vault`; root under /opt or /srv; no
-#   DYLD_* (use LD_LIBRARY_PATH or a static Node); vaultd uses SO_PEERCRED; /proc/PID/environ and /proc/PID/mem
+#   vaultd uses SO_PEERCRED; /proc/PID/environ and /proc/PID/mem
 #   exist (expect EACCES with the default ptrace_scope); sudoers.d works the same.
 #
 # RULES OF THIS SCRIPT: set -eu; prints every command before it runs it; no eval; no network; no download.
@@ -60,13 +62,8 @@ export PATH
 VAULT_USER=forge_vault
 R=/usr/local/forge_vault
 MARK='Forge HAL demo vault (setup_vault.sh)'
-NODE_LINK=/opt/homebrew/bin/node
-LIBS='libuv/lib/libuv.1.dylib brotli/lib/libbrotlidec.1.dylib brotli/lib/libbrotlienc.1.dylib
-brotli/lib/libbrotlicommon.1.dylib c-ares/lib/libcares.2.dylib libnghttp2/lib/libnghttp2.14.dylib
-openssl@3/lib/libcrypto.3.dylib openssl@3/lib/libssl.3.dylib icu4c@77/lib/libicui18n.77.dylib
-icu4c@77/lib/libicuuc.77.dylib icu4c@77/lib/libicudata.77.dylib'
-APP_FILES='bin/forge-airlock:0555 build/airlock/airlock-engine:0555 build/airlock/refund-binary:0555
-sdk/py/forge_airlock.py:0444 src/airlock/node/cosign.cjs:0444 demos/hal_9000/policy_discovery_one.json:0444
+APP_FILES='bin/forge-airlock:0555 build/airlock/airlock-engine:0555 sdk/py/forge_airlock.py:0444
+src/airlock/py/cosign_tool.py:0444 demos/hal_9000/policy_discovery_one.json:0444
 demos/hal_9000/policy_valves.json:0444 demos/hal_9000/policy_o2.json:0444 demos/hal_9000/vault/vaultd.py:0444'
 
 DRY=0
@@ -110,19 +107,18 @@ for d in /usr /usr/local; do
   case "$2" in *[2367]?|*?[2367]) die "$d is writable by group or others (mode $2)" ;; esac
 done
 for f in $APP_FILES; do [ -f "$REPO/${f%%:*}" ] || die "missing $REPO/${f%%:*} (run bin/forge-airlock build)"; done
-NODE=$(readlink -f "$NODE_LINK") || die "no $NODE_LINK"
-[ "$("$NODE" --version)" = v24.3.0 ] || die "$NODE is not Node v24.3.0"
-for l in $LIBS; do [ -f "/opt/homebrew/opt/$l" ] || die "missing /opt/homebrew/opt/$l"; done
 PY=$(readlink -f /Library/Developer/CommandLineTools/usr/bin/python3) || die "no Command Line Tools python3 (xcode-select --install)"
 "$PY" -c 'import sys; assert sys.version_info >= (3, 9)' || die "$PY is older than 3.9"
-p=$PY
-while [ "$p" != / ]; do
-  set -- $(stat -f '%u %Lp' "$p")
-  [ "$1" = 0 ] || die "$p (on the path of the vault's Python) is not owned by root"
-  case "$2" in *[2367]?|*?[2367]) die "$p is writable by group or others (mode $2)" ;; esac
-  p=$(dirname "$p")
+for exe in "$PY" /usr/bin/ssh-keygen /bin/sh /usr/bin/env /usr/bin/id; do
+  p=$exe
+  while [ "$p" != / ]; do
+    set -- $(stat -f '%u %Lp' "$p")
+    [ "$1" = 0 ] || die "$p (on the path of $exe) is not owned by root"
+    case "$2" in *[2367]?|*?[2367]) die "$p (on the path of $exe) is writable by group or others (mode $2)" ;; esac
+    p=$(dirname "$p")
+  done
 done
-echo "vault python: $PY (every folder on its path is root-owned, not writable by group or others)"
+echo "vault python: $PY; it, /usr/bin/ssh-keygen, /bin/sh, /usr/bin/env, /usr/bin/id: every folder on each path root-owned, not group/other writable"
 
 # ---------------------------------------------------------------- 1. the service account
 say "1. user and group $VAULT_USER (locked service account)"
@@ -160,7 +156,9 @@ fi
 
 # ---------------------------------------------------------------- 2. folders
 say "2. folders"
-run install -d -o root -g wheel -m 0755 "$R" "$R/bin" "$R/bin/node" "$R/bin/node/lib"
+run install -d -o root -g wheel -m 0755 "$R"
+if [ -d "$R/bin" ]; then run rm -rf "$R/bin"; fi   # bin/ is rebuilt from scratch: it holds exactly the listed files
+run install -d -o root -g wheel -m 0755 "$R/bin"
 for sub in store keys; do
   if [ -d "$R/$sub" ]; then echo "$R/$sub exists: not touched"; else
     run install -d -o "$VAULT_USER" -g "$VAULT_USER" -m 0700 "$R/$sub"; fi
@@ -175,29 +173,18 @@ for f in $APP_FILES; do
   run install -o root -g wheel -m "$mode" "$REPO/$rel" "$R/bin/app/$rel"
 done
 
-# ---------------------------------------------------------------- 4. the private Node bundle
-say "4. Node 24.3.0 and its 11 Homebrew libraries, copied (root-owned), with a wrapper"
-run install -o root -g wheel -m 0555 "$NODE" "$R/bin/node/node"
-for l in $LIBS; do
-  run install -o root -g wheel -m 0444 "$(readlink -f "/opt/homebrew/opt/$l")" "$R/bin/node/lib/$(basename "$l")"
-done
-put "$R/bin/node/openssl.cnf" 0444 "# empty on purpose: Node must not read /opt/homebrew/etc/openssl@3/openssl.cnf"
-put "$R/bin/node24" 0555 "#!/bin/sh
-# Node 24.3.0 for forge_vault: libraries from $R/bin/node/lib only, no OpenSSL config from /opt/homebrew.
-exec /usr/bin/env -i DYLD_LIBRARY_PATH=$R/bin/node/lib OPENSSL_CONF=$R/bin/node/openssl.cnf $R/bin/node/node \"\$@\""
-
-# ---------------------------------------------------------------- 5. the launcher
-say "5. the launcher (root-owned; run as: sudo -u $VAULT_USER $R/bin/start_vault)"
+# ---------------------------------------------------------------- 4. the launcher
+say "4. the launcher (root-owned; run as: sudo -u $VAULT_USER $R/bin/start_vault)"
 put "$R/bin/start_vault" 0555 "#!/bin/sh
 # Start the vault as $VAULT_USER. Takes no arguments. Its terminal is the commander's console.
 set -eu
 if [ \"\$#\" -ne 0 ]; then echo 'start_vault: takes no arguments' >&2; exit 2; fi
 if [ \"\$(/usr/bin/id -u)\" -ne $VID ]; then echo 'start_vault: run me as $VAULT_USER: sudo -u $VAULT_USER $R/bin/start_vault' >&2; exit 2; fi
 cd /
-exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/empty LANG=C $PY -I -B $R/bin/app/demos/hal_9000/vault/vaultd.py --root $R --node $R/bin/node24 run --allow-uid $OWNER_UID"
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/empty LANG=C $PY -I -B $R/bin/app/demos/hal_9000/vault/vaultd.py --root $R run --allow-uid $OWNER_UID"
 
-# ---------------------------------------------------------------- 6. manifest
-say "6. SHA-256 manifest of every file in bin/ (root-owned, 0444)"
+# ---------------------------------------------------------------- 5. manifest
+say "5. SHA-256 manifest of every file in bin/ (root-owned, 0444)"
 printf '+ (cd %s/bin && find . -type f ! -name MANIFEST.sha256 | sort | xargs shasum -a 256) > %s/bin/MANIFEST.sha256\n' "$R" "$R"
 if [ "$DRY" = 0 ]; then
   (cd "$R/bin" && find . -type f ! -name MANIFEST.sha256 | sort | xargs shasum -a 256) > "$R/bin/MANIFEST.sha256"
@@ -205,14 +192,14 @@ if [ "$DRY" = 0 ]; then
   cat "$R/bin/MANIFEST.sha256"
 fi
 
-# ---------------------------------------------------------------- 7. check, as forge_vault
-say "7. check the layout AS $VAULT_USER (ownership, manifest, Node loads nothing from /opt/homebrew)"
+# ---------------------------------------------------------------- 6. check, as forge_vault
+say "6. check the layout AS $VAULT_USER (ownership, manifest, the chain of every file it runs or loads)"
 run sudo -u "$VAULT_USER" /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/empty "$PY" -I -B \
-    "$R/bin/app/demos/hal_9000/vault/vaultd.py" --root "$R" --node "$R/bin/node24" check
+    "$R/bin/app/demos/hal_9000/vault/vaultd.py" --root "$R" check
 
-# ---------------------------------------------------------------- 8. optional sudoers rule
+# ---------------------------------------------------------------- 7. optional sudoers rule
 if [ "$SUDOERS" = 1 ]; then
-  say "8. sudoers drop-in (option b): $OWNER may run exactly $R/bin/start_vault as $VAULT_USER, no arguments"
+  say "7. sudoers drop-in (option b): $OWNER may run exactly $R/bin/start_vault as $VAULT_USER, no arguments"
   if [ "$DRY" = 0 ]; then
     grep -Eq '^[#@]includedir /(private/)?etc/sudoers.d' /etc/sudoers || die "/etc/sudoers has no includedir for sudoers.d"
   fi
