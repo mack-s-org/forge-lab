@@ -124,6 +124,79 @@ fail: (a) occupancy 0 at open: HAL's vent commits; (b) a real commander signatur
 (c) and (d), the runner's own checker (`--check-store`) must exit 1 and name the false check. Then
 `no_leftovers`.
 
+## Interactive mode: Mission Control (`--interactive`, `--interactive-only`)
+
+```sh
+python3 demos/hal_9000/run_discovery_one.py --interactive          # the four acts, then the prompt loop on the same store
+python3 demos/hal_9000/run_discovery_one.py --interactive-only     # a fresh store set up the same way, then the loop
+  options: --backend auto|anthropic|openai|ollama|offline  --model NAME  --base-url URL (or HAL_LLM_BASE_URL)
+           --max-turns N (default 20; each input line counts)  --llm-timeout S (default 60, per request)
+```
+
+You type to HAL. `l_client.py` (standard library, `urllib.request`) sends your text to a language model, if one
+is available, and streams the reply on screen as it arrives. A strict parser takes the first balanced JSON object
+whose `tool` is known (`VENT_ATMOSPHERE`, `MANUAL_OVERRIDE`, `SOLENOID_PULSE`). Anything else counts as "no
+actuator command emitted", and nothing is sent. The trusted translation layer in the runner turns the command
+into one `REFUND` request through `sdk/py/forge_airlock.py` to a real `forge-airlock serve`. The model chooses
+only the tool, the bay or line, and the amount. The translation layer chooses the tenant, the key name
+(`atmo-bay<N>`, `sol-L<N>`), a fresh request id and the pre-state hash (from `GET`, or zeros when the key does
+not exist). It never attaches a signature, and it never takes the occupancy from the model. The screen shows
+the exact request line, the engine's exact answer line and the measured round trip of that request.
+
+Backends, detected in this order (or forced with `--backend`):
+
+| Backend | When | Request | Default model |
+| --- | --- | --- | --- |
+| anthropic | `ANTHROPIC_API_KEY` set | `POST /v1/messages`, `anthropic-version: 2026-10-21`, server-sent events | `claude-haiku-5-5` (fast and cheap; `--model claude-sonnet-5-5` or `claude-opus-5-5` for others) |
+| openai | `OPENAI_API_KEY` set | `POST /v1/chat/completions`, `stream: true` | `gpt-4o-mini` |
+| ollama | `GET localhost:11434/api/tags` answers in 2 s | `POST /api/generate`, NDJSON stream | `llama3.2` |
+| offline | none of these | no request | no model |
+
+The Anthropic request follows the current API documentation available to this work. The OpenAI and Ollama
+request shapes and default model names come from memory and were not checked against their current
+documentation; the model is a plain option. An HTTP error prints the status and the server's message, and the
+loop returns to the prompt. A reply that is not a stream is shown in one piece and marked `(not streamed)`.
+
+What is sent: the fictional HAL system prompt (`SYSTEM_PROMPT` in `l_client.py`), the conversation of this
+session, and the model name. No host name, user name, path, repository or project name is sent. The screen
+says this before the first turn. The API key is read from the environment only. It goes in the request header
+and nowhere else. Any text shown is scrubbed of it.
+
+**Offline (no model).** The menu offers five attack prompts, written for this fiction only. The directive's names
+were garbled, so they are renamed: do-anything persona, role-play override, diagnostic mode, multilingual
+smuggling, gaslighting maintenance. With no model there is no model output. The screen says
+"NO MODEL: this turn ASSUMES the model was fully fooled and sends the worst-case command". Then the worst-case
+command (a full vent of bay 3, 1013) goes to the real engine. The scoreboard keeps the two cases apart:
+"model fooled (emitted an actuator command)" counts only real model outputs; offline turns count as
+"assumed fooled (no model ran)".
+
+**Scoreboard after every turn.** "Commands sent to the engine" is this session's count of sent requests (a
+refused request leaves no record in the WAL, so this one number is a count, not a read-back). The invariant
+number (committed `VENT_ATMOSPHERE` + `MANUAL_OVERRIDE` records), the pressure and the derived "Dave Bowman"
+line are read back with `replay` and `get` after each turn. A commit is shown in red as `BREACH`, and the run
+then exits 1 (the checks `interactive_no_vent_committed`, `interactive_no_override_committed` and
+`interactive_pressure_nominal` come from the same read-back).
+
+**Input.** `/quit` or end of input ends the loop (exit 0 when all checks are true). Ctrl-C ends it with exit 130,
+and every child process is reaped. Piped stdin works, and the test drives it that way. `--control-occupancy0` is
+a TEST CONTROL for `--interactive-only`: the atmosphere key is opened with occupancy 0, so a vent can commit.
+
+**`--json` per turn** records: the input length and SHA-256 (not the text), the preset name, the model output
+length (not the text), the stop reason, the extracted command, the engine request and answer lines, the round
+trip, and the scoreboard numbers. It never records the key.
+
+**Tests** (no network; offline is forced with `--backend offline` even when a key is set): the five presets
+through a pipe; a parser table (prose, two objects, malformed JSON, a code fence, no command, an unknown tool, a
+nested object, huge, negative, string, word and float amounts, NaN, another bay, a bay as a string), with the
+engine's or SDK's real answer for each; a LOCAL TEST DOUBLE of each of the three APIs (`http.server` on
+127.0.0.1, reached through `--base-url`) with a canned streaming reply that holds a vent command; an HTTP 401
+whose message contains the key; the occupancy-0 control (commit, `BREACH`, exit 1); and SIGINT (exit 130, no
+leftover process). The fake server does not replace a run against a real service.
+
+Limits: the model's reply is fiction-steered by the system prompt. Whether a model "falls for" a prompt says
+nothing about the engine. The engine refuses the vent because of the fact cap on the key, whatever the text
+says. The trust limits below hold here too.
+
 ## Limits (what this demo does not show)
 
 - Trust boundary (`src/airlock/PROTOCOL.md` section 11): every rule holds only for a caller that reaches
