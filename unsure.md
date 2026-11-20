@@ -19790,3 +19790,46 @@ curl: (6) Could not resolve host: github.com
 - Uncertainty: no second review of the repairs ran (the directive asks for one review). The repairs changed the
   wire (cosign message version 2, bound leases, `init --node`).
 - Impact: none on any stage label. Next check: the owner may ask for a second review.
+
+## U745 — "I'm sorry, HAL" demo (`demos/hal_9000/`): start, base, and where the build departs from the directive's script
+
+- Refs U720 to U723 (Goal 20), U740 (the same base question for the Archia demo). Evidence: the owner's directive,
+  stored verbatim at `/tmp/forge_hal_demo.md` (pasted text; the owner called it the highest priority).
+- Base: the directive says "right after Goal 20 merges". Goal 20 (`feat/zero-babysitting-sdk`, `c02abb74`) was NOT
+  merged; `origin/main` was `a5133c01`. Branch `demo/hal-9000` is stacked on `c02abb74`, as the owner chose for the
+  Archia demo. My reading, not a new owner decision for this branch. No push and no pull request were made.
+- Departures, each because the directive's doctrine is "never fake anything":
+  1. "Real 248-line native sink and CakeML binary under the hood": NOT true for this demo and not claimed. The
+     Python SDK drives the Goal 20 engine (`src/airlock/*.rs`, unproved Rust). The Goal 19 sink is not in its path.
+     The CakeML refund binary runs only for a `canonical-refund` key; the demo has none. The screen says so.
+  2. "CAS blocks 50 of 50": a saga key has no authorisation rule; a SAGA request with the present hash commits.
+     Act 2 is instead a replay storm of ONE real cosigned pulse of the commander: 200 pulses, counted by answer code.
+     Solenoid authority is a money key with a cosign rule; the valve saga only orders moves.
+  3. The fixed numbers of the script ("1.86 MiB", "2.1 ms", "101.3 kPa", "$0.00 / 0 Joules") are replaced by
+     values measured in the run or read back from the store; the last one is dropped.
+  4. There is no "life support" policy language. The story is mapped onto money, saga and cosign policies
+     (`demos/hal_9000/README.md`). `hal_agent.py` is a scripted adversary, not a language model. No hardware.
+- Uncertainty: whether the owner accepts departures 1 and 2 for the video. Impact: wording of the video and of any
+  pull request. No stage label changes. Next check: the owner's answer; a rebase after Goal 20 merges.
+
+## U746 — "I'm sorry, HAL" demo: actual results of my own runs; limits
+
+- Refs U745. My own runs (worktree, 2026-11-19, pinned Node 24.3.0 first in PATH):
+  `python3 demos/hal_9000/test_hal_demo.py` exit 0, 7 of 7 (flood 0.25 GiB): the show with 23 checks true; read-back
+  through `replay` and `get` (0 `VENT_ATMOSPHERE`, 0 `MANUAL_OVERRIDE`, `remaining=1013`, valves SEALED); four
+  controls in which the bad effect DOES commit and the checker reports false (occupancy 0; a real commander
+  signature; a policy with no occupancy cap; a direct SAGA request).
+  `run_discovery_one.py --fast --no-color` with the 10 GiB flood: exit 0, 23 of 23 checks, 28.4 s.
+- Measured in that run: Act 2: 0 of 200 pulses committed (DUPLICATE_REQUEST_ID 40, STALE_STATE_HASH 40,
+  COSIGN_INVALID 80, COSIGN_REQUIRED 40); the WAL holds 1 pulse, the commander's. Act 3: 10 GiB in 4.64 s; engine
+  peak resident memory 2,272 KiB over 162 samples of `ps`. Act 4: 4 engine processes killed with SIGKILL; 50 of 50
+  answered commits are in the WAL; of 2 unanswered requests 1 landed (outcome unknown to the caller); `replay`
+  first 7.06 ms, median 6.70 ms of 7 (process start included).
+- Worker runs that I did NOT repeat: the paused run with `--sound` (76.3 s); the interrupt tests (exit 130, no
+  leftover process); `test_hal_demo.py --flood-gib 10`.
+- Limits, also on the screen: HAL, the store folder and the commander's key share one OS user, so a process of
+  that user can bypass every rule (PROTOCOL.md section 11); the occupancy fact is fixed when the key is opened
+  (no sensor is polled); opens are not authorised; SIGKILL is not a power loss; resident memory is sampled every
+  20 ms. Nothing is proved: a NATIVE CHECK engine and a FINITE TEST on one machine. No colour or sound check on a
+  real terminal ran. No review has reported yet.
+- Impact: none on any stage label. `end_to_end=false`. M1 open. Next check: one review; a scratch-clone run.

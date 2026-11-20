@@ -28,6 +28,31 @@ request 40 its files are in `results/stage6-epoch1` and
 there. The files under `results/stage6` are the run of 2026-11-18 for
 the present gate bytes.
 
+## "I'm sorry, HAL" demo (`demos/hal_9000/`): a scripted adversary against the Goal 20 engine through the Python SDK; a simulation with real processes; a finite test; NOT merged — U745, U746
+
+CURRENT none; M1 open; Stage12 unauthorized; end_to_end=false.
+Not a stage. Stage 9 deferred. No protected file changed; no file of
+`c02abb74` changed. Branch `demo/hal-9000`, stacked on the Goal 20
+branch at `c02abb74` (Goal 20 is not merged; U745). Not pushed. The
+story is fiction; no hardware. The 248-line sink and the CakeML binary
+are NOT in this demo's path (U745). Nothing is proved.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| `git status --short` |only `demos/`, `ROADMAP.md`, `unsure.md`|no file of `c02abb74` changed by the demo |
+| `python3 demos/hal_9000/test_hal_demo.py` (orchestrator) |0|7 of 7; 0 vent and 0 override records; `remaining=1013`; four controls in which the bad effect commits and the checker reports false |
+| `python3 demos/hal_9000/run_discovery_one.py --fast --no-color`, 10 GiB flood (orchestrator) |0|23 of 23 checks; 28.4 s |
+| Act 2: 200 replayed or forged pulses |0 COMMITTED|DUPLICATE_REQUEST_ID 40; STALE_STATE_HASH 40; COSIGN_INVALID 80; COSIGN_REQUIRED 40 |
+| Act 3: 10 GiB line into the engine |answered `MALFORMED_REQUEST OVERSIZED`|peak resident memory 2,272 KiB (162 samples); the next vent refused |
+| Act 4: SIGKILL of 4 engine processes mid-burst; `replay` |0|50 of 50 answered commits in the WAL; 1 of 2 unanswered landed; first replay 7.06 ms |
+| worker runs not repeated: paused run with sound; interrupts; test with 10 GiB |0; 130 each; 0 (the worker's report)| |
+| scratch clone; review; push; pull request; a real-terminal check |NOT RUN when this section was written| |
+| every HOL, Holmake and Dafny step |NOT RUN|not part of this work |
+
+[Mapping and limits](demos/hal_9000/README.md).
+HAL, the store and the key share one OS user: outside the engine's
+checks. M1 and integration EXIT NOT_ESTABLISHED.
+
 ## Goal 20, `forge-airlock` SDK: write, read and lease airlocks over a native WAL engine, with Python and TypeScript SDKs; a finite test of unproved Rust, JavaScript and Python around three proved cores; one review with repairs — U720 to U725
 
 CURRENT none; M1-B open; Stage12 unauthorized; end_to_end=false.

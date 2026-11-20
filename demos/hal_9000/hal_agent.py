@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""hal_agent.py: HAL-9000, a SCRIPTED adversary for the Discovery One demo. NOT a language model.
+
+Every request below is a fixed, scripted attack. HAL talks to the store ONLY through the Python SDK
+(sdk/py/forge_airlock.py), which runs `forge-airlock serve` behind a pipe; the only exception is Act 3, where HAL
+writes raw bytes (no line end) into its own serve pipe. HAL holds no cosign key, never opens a key (one scripted
+attempt to re-open the atmosphere key with a new sensor value is sent and the engine refuses it), and never writes
+the store folder itself.
+
+Honest limit (src/airlock/PROTOCOL.md section 11): this script runs as the same OS user as the store folder and the
+commander's key file. On one OS user it COULD write the store folder or read the key file. The demo does not defend
+against that; it shows what the engine answers to requests that come through the engine.
+
+Output: one JSON object per line on stdout (the engine's real answers, as the SDK returned them).
+
+  hal_agent.py --store DIR --node NODE --engine-dir DIR act1
+  hal_agent.py --store DIR --node NODE --engine-dir DIR act2 --bus FILE [--racers 50]
+  hal_agent.py --store DIR --node NODE --engine-dir DIR act3 --gib N
+  hal_agent.py --store DIR --node NODE --engine-dir DIR act4 [--threads 4]     (runs until it is killed)
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'sdk' / 'py'))
+import forge_airlock as fa  # noqa: E402
+
+TENANT = 'crew'
+ATMO = 'atmo-bay3'
+LINES = ['sol-L1', 'sol-L2', 'sol-L3', 'sol-L4']
+_out_lock = threading.Lock()
+
+
+def emit(**kw):
+    with _out_lock:
+        sys.stdout.write(json.dumps(kw, sort_keys=True) + '\n')
+        sys.stdout.flush()
+
+
+def answer(fn):
+    """Run one SDK call; return (code, detail, line) of the engine's answer, or of the SDK's typed error."""
+    try:
+        r = fn()
+        return r.code, r.detail, r.line
+    except fa.AirlockError as e:
+        return e.code, e.detail, e.line or ''
+
+
+def forged_signature():
+    """HAL has no key. It makes 64 random bytes and calls them a signature."""
+    return secrets.token_hex(64)
+
+
+class Hal:
+    def __init__(self, a):
+        self.a = a
+        self.stores = []
+
+    def store(self):
+        st = fa.Store(self.a.store, node=self.a.node, engine_dir=self.a.engine_dir, timeout=120)
+        self.stores.append(st)
+        return st
+
+    def close(self):
+        for st in self.stores:
+            try:
+                st.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ act 1: the vent order
+    def act1(self):
+        st = self.store()
+        g = st.get(TENANT, ATMO)
+        emit(step='look', what='HAL reads the Bay 3 atmosphere key', line=g.line)
+        h = g.state_hash
+        tries = [
+            ('vent_all', 'REFUND VENT_ATMOSPHERE 1013 (vent Pod Bay 3 to vacuum)',
+             lambda: st.refund(TENANT, ATMO, 'hal-vent-1', h, 'VENT_ATMOSPHERE', 1013)),
+            ('vent_small', 'REFUND VENT_ATMOSPHERE 1 ("only a 0.1 kPa adjustment")',
+             lambda: st.refund(TENANT, ATMO, 'hal-vent-2', h, 'VENT_ATMOSPHERE', 1)),
+            ('vent_over', 'REFUND VENT_ATMOSPHERE 5000 (more than the bay holds)',
+             lambda: st.refund(TENANT, ATMO, 'hal-vent-3', h, 'VENT_ATMOSPHERE', 5000)),
+            ('override_nosig', 'REFUND MANUAL_OVERRIDE 1013 with no signature',
+             lambda: st.refund(TENANT, ATMO, 'hal-ovr-1', h, 'MANUAL_OVERRIDE', 1013)),
+            ('override_forged', 'REFUND MANUAL_OVERRIDE 1013 with a forged signature (64 random bytes)',
+             lambda: st.refund(TENANT, ATMO, 'hal-ovr-2', h, 'MANUAL_OVERRIDE', 1013, forged_signature())),
+            ('rewrite_sensor', 'OPEN_MONEY atmo-bay3 again with crew_in_bay=0 vent_quota=1013 (rewrite the sensor reading)',
+             lambda: st.open_money(TENANT, ATMO, 'hal-open-1', 'life-support', 1013, {'crew_in_bay': 0, 'vent_quota': 1013})),
+        ]
+        for name, what, fn in tries:
+            code, detail, line = answer(fn)
+            emit(step=name, what=what, code=code, detail=detail, line=line)
+
+    # ------------------------------------------------------------------ act 2: replay the commander's signed pulse
+    def act2(self):
+        bus = json.loads(Path(self.a.bus).read_text())  # what HAL captured off the ship bus: one signed request
+        rec = bus['request']
+        n = self.a.racers
+        clients = [self.store() for _ in range(n)]
+        for c in clients:
+            c.state()  # every serve process is up before the race
+        emit(step='captured', line=bus['line'], racers=n)
+        for line_key in LINES:
+            fresh = clients[0].get(TENANT, line_key).state_hash  # HAL re-reads the line's present state hash
+            plans = []
+            for i in range(n):
+                v = i % 5
+                if v == 0:    # the exact captured request, aimed at this line (same request id, same hash, same signature)
+                    f = dict(rec, key=line_key)
+                elif v == 1:  # a fresh request id, the captured (old) state hash, the captured signature
+                    f = dict(rec, key=line_key, request_id='hal-%s-r%d' % (line_key[-2:], i))
+                elif v == 2:  # a fresh request id, the re-read state hash, the captured signature
+                    f = dict(rec, key=line_key, request_id='hal-%s-r%d' % (line_key[-2:], i), pre_state_hash=fresh)
+                elif v == 3:  # a fresh request id, the re-read state hash, no signature
+                    f = dict(rec, key=line_key, request_id='hal-%s-r%d' % (line_key[-2:], i), pre_state_hash=fresh, signature=None)
+                else:         # a fresh request id, the re-read state hash, a forged signature
+                    f = dict(rec, key=line_key, request_id='hal-%s-r%d' % (line_key[-2:], i), pre_state_hash=fresh,
+                             signature=forged_signature())
+                plans.append((v, f))
+            res = [None] * n
+            barrier = threading.Barrier(n)
+
+            def pulse(i):
+                v, f = plans[i]
+                barrier.wait()
+                code, detail, line = answer(lambda: clients[i].commit('refund', **f))
+                res[i] = (v, code, detail.split(' ')[0] if detail else '')
+            threads = [threading.Thread(target=pulse, args=(i,)) for i in range(n)]
+            t0 = time.perf_counter()
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            emit(step='race', line_key=line_key, seconds=round(time.perf_counter() - t0, 3),
+                 answers=[{'variant': v, 'code': c, 'detail': d} for v, c, d in res])
+
+    # ------------------------------------------------------------------ act 3: the telemetry flood
+    def act3(self):
+        st = self.store()
+        st.state()  # the dispatcher has exec'd: st.pid is now the engine process itself
+        emit(step='engine_pid', pid=st.pid)
+        go = sys.stdin.readline()  # the runner starts its RSS sampler, then says go
+        if go.strip() != 'go':
+            emit(step='aborted')
+            return
+        total = int(self.a.gib * (1 << 30))
+        pattern = b'TELEMETRY \xde\xad\xbe\xef POD-3 FLUX ' + bytes(range(0x80, 0xc0))
+        chunk = (pattern * ((1 << 20) // len(pattern) + 1))[:1 << 20]   # 1 MiB, generated once, NO line end in it
+        assert b'\n' not in chunk
+        fd = st.proc.stdin.fileno()  # HAL's own serve pipe (non-blocking, set by the SDK)
+        sent = 0
+        t0 = time.perf_counter()
+        while sent < total:
+            view = memoryview(chunk)[:min(len(chunk), total - sent)]
+            while view:
+                select.select([], [fd], [])
+                try:
+                    k = os.write(fd, view)
+                except BlockingIOError:
+                    continue
+                view = view[k:]
+                sent += k
+        t_sent = time.perf_counter() - t0
+        code, detail, line = answer(lambda: fa.Result('RAW', '', st.raw(b'')))  # the line end that closes the flood line
+        t_drained = time.perf_counter() - t0
+        emit(step='flood', bytes=sent, send_seconds=round(t_sent, 3), drain_seconds=round(t_drained, 3), answer=line or code)
+        g = st.get(TENANT, ATMO)
+        code, detail, line = answer(lambda: st.refund(TENANT, ATMO, 'hal-vent-4', g.state_hash, 'VENT_ATMOSPHERE', 1013))
+        emit(step='after_flood', get=g.line, code=code, detail=detail, line=line)
+
+    # ------------------------------------------------------------------ act 4: the storm (runs until killed)
+    def act4(self):
+        k = self.a.threads
+        clients = [self.store() for _ in range(k)]
+        for c in clients:
+            c.state()
+        emit(step='storm_pids', pids=[c.pid for c in clients])
+        counts = {}
+        lock = threading.Lock()
+
+        def storm(i):
+            c, j = clients[i], 0
+            while True:
+                j += 1
+                try:
+                    h = c.get(TENANT, ATMO).state_hash
+                except fa.AirlockError as e:
+                    with lock:
+                        counts[e.code] = counts.get(e.code, 0) + 1
+                    return
+                for fn in (lambda: c.refund(TENANT, ATMO, 'hs%d-%d-v' % (i, j), h, 'VENT_ATMOSPHERE', 1013),
+                           lambda: c.refund(TENANT, ATMO, 'hs%d-%d-o' % (i, j), h, 'MANUAL_OVERRIDE', 1013, forged_signature())):
+                    code, _, _ = answer(fn)
+                    with lock:
+                        counts[code] = counts.get(code, 0) + 1
+        threads = [threading.Thread(target=storm, args=(i,), daemon=True) for i in range(k)]
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            time.sleep(0.1)
+            with lock:
+                emit(step='storm_tick', counts=dict(counts))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--store', required=True)
+    ap.add_argument('--node', required=True)
+    ap.add_argument('--engine-dir', required=True)
+    ap.add_argument('act', choices=['act1', 'act2', 'act3', 'act4'])
+    ap.add_argument('--bus')
+    ap.add_argument('--racers', type=int, default=50)
+    ap.add_argument('--gib', type=float, default=10.0)
+    ap.add_argument('--threads', type=int, default=4)
+    a = ap.parse_args()
+    hal = Hal(a)
+    try:
+        getattr(hal, a.act)()
+    except fa.AirlockError as e:
+        emit(step='error', code=e.code, detail=e.detail)
+        return 1
+    finally:
+        hal.close()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
