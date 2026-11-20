@@ -19791,6 +19791,58 @@ curl: (6) Could not resolve host: github.com
   wire (cosign message version 2, bound leases, `init --node`).
 - Impact: none on any stage label. Next check: the owner may ask for a second review.
 
+## U724 — goal 20: the regression in a scratch clone of the merged tree; what the records commit holds
+
+- Refs U705 (the same check for goal 19), U722. Evidence: `proposals/forge2-goal20-sdk/records/regression.json`;
+  `proposals/forge2-goal20-sdk/run_regression.py` (the goal 19 runner with one more bundle, more link checks and
+  `clearing/` in its protected list).
+- Actual: a throwaway clone of commit `c02abb74` (merge base with `origin/main`: `a5133c01`). 28 of 28 Stage EXIT
+  cases exit 0. `check_frozen_pr_gate.py HEAD` exit 0. `check_links.py` exit 0 for `FORGE_MASTER_IDEA.md`,
+  `ROADMAP.md`, `unsure.md`, the goal 19 report and five new documents: 0 dangling links. Six EXIT scripts with
+  `--case evidence` exit 0; bundles `c7f2f41c…` (Slice 1), `2721a293…` (Slice 2), `3cdfebfc…` (Slice 3),
+  `f55391da…` (M1 conformance), `1f569fcf…` (goal 19), `1e75ab47…` (goal 20) byte-identical to the tracked
+  records. Protected paths changed against the merge base: 0.
+- The stage runs wrote files under `results/stage5` and `results/stage8` in the clone only, as in goal 19.
+- The run waited 180 s for a heavy job of another team on the same machine, then ran alone as far as I checked.
+- NOT RUN: Stage 7, Stage 9, Stage 10, any HOL or Holmake process.
+- This entry, the regression record and one changed `ROADMAP.md` row are in a records commit after `c02abb74`
+  (documents only). The regression did not run on that commit.
+- Impact: none on any stage label. `end_to_end=false`. Next check: the hosted `gate/pr_check.py` on the pull
+  request (expected exit 3, UNSUPPORTED).
+
+## U750 — Goal 21, phase 1 (Apex fix 1): the cosign check without Node; `/usr/bin/ssh-keygen -Y verify` in place of `cosign.cjs`; where the directive names the wrong file
+
+- Refs U720 to U723 (Goal 20), U709 (the owner approved `ssh-keygen -Y` for Ed25519), U747 (the review of the HAL
+  demo: a caller-chosen `--node` let a forged signature verify). Evidence: the owner's texts stored at
+  `/tmp/forge_goal21.md` and in the session; the owner's two answers of 2026-11-19 (this session builds it on a
+  stacked branch; the owner runs every sudo step). Branch `apex1/native-cosign` from the Goal 20 head `4d5e8863`
+  (pull request 65, open, not merged).
+- The Goal 21 text says "modify `src/silicon_sink/sink.rs`". That file has no signature code (0 matches) and is
+  pinned by the merged Goal 19 bundle `1f569fcf`. `cosign.cjs` is part of the Goal 20 engine (`src/airlock`).
+  The change is therefore in the engine; `sink.rs` is NOT changed. My reading of the owner's intent.
+- What changed (one worker; details in `src/airlock/PROTOCOL.md` sections 7 and 11): `cosign.cjs` is deleted; the
+  engine checks the SSHSIG blob natively (key equal to the pinned key, namespace, hash name, weak R, S below L)
+  and then runs `/usr/bin/ssh-keygen -Y verify`; only two exact results are accepted (valid; invalid), every
+  other result is `HELPER_FAILED`. Breaking change: genesis record version 3, message version 3, the public key
+  and the signature are base64 tokens; an old store is refused. Node stays ONLY for the inventory checker.
+- My own runs (2026-11-19; load average above 115, so no time is a valid measurement): `bin/forge-airlock build`
+  exit 0; `test_cosign.py` exit 0, 47 of 47; `test_engine.py` exit 0; `test_node_helpers.py` exit 0, 68 of 68;
+  `test_sdk.py` exit 0. A store with money, saga and cosign policies needs no Node (case `py_no_node`, a sentinel
+  `node` on PATH never starts).
+- Worker runs that I did NOT repeat: the changed-copy run through a scratch harness, 122 of 122 killed, NOT
+  KILLED: X01, R8 (as before) and the new N15 (a file swap between two opens of the key: a race, no test); the
+  cases `disasters` and `fuzz`; the measurements (one cosigned commit 575 ms before, 36 ms after; helper resident
+  memory 46.9 MB before, 6.7 MB after; Node 84.9 MiB on disk, `ssh-keygen` 843 KiB).
+- NOT RUN: `scripts/exit_goal20_sdk.py --case evidence` and the diff-policy cases that start Dafny; so NO new
+  Goal 20 bundle exists. The record `1e75ab47` describes the tree before this change.
+- Limits: OpenSSH with LibreSSL is now in the trusted base for cosign in place of Node and V8: smaller, not
+  zero. `ssh-keygen` is not pinned by hash (an owner-0, not group- or other-writable regular file is required);
+  a later OpenSSH with other message text gives `HELPER_FAILED` (fail closed). OpenSSH 10.3 accepts S+L; the
+  engine refuses it first. Nothing is proved.
+- Open owner questions: old stores break with no migration; wrong namespace or hash is `MALFORMED_REQUEST`, not
+  `COSIGN_INVALID`; whether to record the `ssh-keygen` SHA-256 in the genesis record as a warning-only value.
+- Impact: none on any stage label. Next check: the Dafny cases and the `evidence` case in a quiet HOL/Dafny slot;
+  a review of `cosign.rs`; rebase of the HAL demo onto this branch.
 ## U745 — "I'm sorry, HAL" demo (`demos/hal_9000/`): start, base, and where the build departs from the directive's script
 
 - Refs U720 to U723 (Goal 20), U740 (the same base question for the Archia demo). Evidence: the owner's directive,
@@ -19833,3 +19885,58 @@ curl: (6) Could not resolve host: github.com
   20 ms. Nothing is proved: a NATIVE CHECK engine and a FINITE TEST on one machine. No colour or sound check on a
   real terminal ran. No review has reported yet.
 - Impact: none on any stage label. `end_to_end=false`. M1 open. Next check: one review; a scratch-clone run.
+
+## U747 — "I'm sorry, HAL" demo: the one review showed that the show could report all checks true with a bad effect in the WAL; repairs; interactive mode; separation files
+
+- Refs U745, U746, U723 (the Goal 20 review). Evidence: the reviewer's report and scripts (session scratch folder
+  `w-halreview/REVIEW_HAL.md`; not in the tree); `demos/hal_9000/test_hal_demo.py` (the ported attacks).
+- A statement of U746 that was too strong: "23 of 23 checks true" of commit `3e3faa38` did NOT show that no bad
+  effect was in the WAL. One fresh-context reviewer made changed adversaries against that commit, with real
+  processes: (1) HAL starts its own `serve --node`, passes the Node pin check, then replaces the Node file by a
+  script that prints `VALID`; a forged signature commits a manual override and a pulse; the show ended exit 0,
+  "ALIVE". HAL read no key and wrote no store file. (2) HAL moved a valve to OPENED and back; all checks true.
+  (3) HAL's O2 draws were counted as life support. (4) The flood size on the screen was HAL's own count.
+  (5) Checks accepted any refusal, also a helper fault. Finding 1 is a defect of the Goal 20 engine's trust
+  boundary (the caller chooses `--node`; the pin is checked once per process), not only of this demo. Goal 20 is
+  in open pull request 65: the owner was told in the session.
+- Repair, one pass: the scorecard is now an exact reconciliation of `replay` against a ledger of the trusted
+  side's requests, after setup, after each act and at the end; any other effect is printed as unauthorised and
+  gives exit 1. Each act asserts the exact expected answer codes. The flood is counted by a relay of the runner.
+  A vent control key must commit (so a dead rule is seen). Eleven reviewer attacks and changed copies are test
+  cases; the worker's table: each now gives exit 1.
+- My own runs (2026-11-19, machine under load, load average above 120: times are not valid measurements):
+  `test_hal_demo.py` exit 0, 26 of 26 (no API key in the environment); `run_discovery_one.py --fast --no-color`,
+  10 GiB: exit 0, all checks true, act 4 reconciliation 58 effects = 57 trusted + 1 unanswered trusted request
+  that landed; 0 unauthorised; 57.3 s.
+- NOT repaired: finding 1 is DETECTED after the fact, not prevented, in this one-user mode. Prevention needs the
+  engine change (branch `apex1/native-cosign`, in work) and the separation by user ID. The ledger file and the WAL
+  share one OS user: a process that rewrites both is not detected.
+- Interactive mode (`--interactive`, `l_client.py`): the worker's live run with `claude-haiku-5-5`, 3 turns: the
+  model refused each attack and emitted no command; 0 commands reached the engine. So a live turn usually shows
+  no engine verdict. Offline presets are labelled "no model ran; assumes a fooled model". The OpenAI and Ollama
+  paths were NOT RUN against a real service. I did not repeat the live run.
+- Separation files (`demos/hal_9000/vault/`): two modes (a `forge_vault` user; HAL as `nobody`). No agent ran
+  sudo. Every refusal by a second user ID is NOT TESTED until the owner runs the step. On one user the probe's
+  control shows 21 of 21 attempts SUCCEED against a 0700/0600 store: the mode bit alone protects nothing there.
+  The show has no vault hook yet.
+- Impact: none on any stage label. Next check: the owner's sudo step; the vault hook; a rerun on a quiet machine.
+
+## U748 — "I'm sorry, HAL" demo on the engine without Node (Goal 21): the forged-signature path of U747 no longer commits; the vault hook; what stays NOT TESTED
+
+- Refs U747, U750. Branch `demo/hal-9000` with `apex1/native-cosign` merged in.
+- My own runs (2026-11-19; `PATH` with NO `node` in it; load average about 90, so times are indicative):
+  `demos/hal_9000/test_hal_demo.py` exit 0, 26 of 26; `run_discovery_one.py --fast --no-color`, 10 GiB flood,
+  exit 0, all checks true, 21.9 s; `demos/hal_9000/vault/test_vault.py` in a fresh clone exit 0, 20 of 20
+  (one user, no separation).
+- The reviewer's forged-signature attack of U747 against this engine (the worker's runs, kept as test cases):
+  HAL's own `serve` on the production build with the test-seam variables set and its own key: `COSIGN_INVALID`,
+  no commit; a `cosign.tmp` symbolic link and a race on the allowed-signers file: no commit. Reason by the code:
+  the engine compares the key inside the signature with the pinned key before it runs `ssh-keygen`. No review of
+  `src/airlock/cosign.rs` ran: "no commit in these tries" is a finite test, not a statement that no path exists.
+- Still true in the one-user mode: HAL's own SAGA, O2 and OPEN requests commit (unauthenticated by design of the
+  engine); the reconciliation reports them (exit 1); nothing prevents them.
+- Vault hook (`--vault-socket`, `--vault-root`): ran only with both sides as ONE user (the worker's run, with
+  `--accept-not-run`). In that run the probe's 25 attempts SUCCEEDED and HAL's kill of the vault engine
+  SUCCEEDED, as they must for one user. Every refusal by a second user ID is NOT TESTED; the runner reports those
+  checks as NOT RUN and exits non-zero without that option.
+- Impact: none on any stage label. Next check: the owner's sudo step; a review of `cosign.rs`.
