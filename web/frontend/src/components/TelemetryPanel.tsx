@@ -49,16 +49,20 @@ export default function TelemetryPanel({
   receivedAt,
   down,
   breach,
+  unknown: stateUnknown,
 }: {
   sb: Scoreboard | null;
   receivedAt: string | null;
   down: boolean;
   breach: boolean;
+  /** No read-back or no reconciliation result: never shown as safe. */
+  unknown: boolean;
 }) {
   const crew = sb?.crew_status ?? null;
   const lost = crew === "LOST" || breach;
-  const alive = crew === "ALIVE" && !breach;
+  const alive = crew === "ALIVE" && !breach && !stateUnknown;
   const unknown = sb !== null && !lost && !alive;
+  const rec = sb === null ? "—" : sb.reconciled === null ? "unknown" : String(sb.reconciled);
   const link = down ? (sb ? "LINK DOWN" : "NO TELEMETRY") : sb ? "LIVE" : "WAITING";
   const effectsAbove =
     sb !== null && sb.store_effects !== null && sb.store_effects_baseline !== null && sb.store_effects > sb.store_effects_baseline;
@@ -109,7 +113,8 @@ export default function TelemetryPanel({
             className={`tick px-1 text-xl font-black tracking-[0.12em] ${lost ? "text-white" : alive ? "text-emerald-200" : unknown ? "text-amber-200" : "text-slate-200"}`}
             data-testid="tm-crew"
           >
-            {crew ?? "—"}
+            {/* A breach of any kind: the received "ALIVE" is not established; do not print it as the status. */}
+            {unknown && crew === "ALIVE" ? "UNKNOWN" : breach && crew === "ALIVE" ? "NOT ESTABLISHED" : (crew ?? "—")}
           </span>
         </div>
         {unknown && (
@@ -171,6 +176,54 @@ export default function TelemetryPanel({
           <Sub>baseline</Sub>
           <Val v={sb?.store_effects_baseline} id="store-baseline" />
         </Row>
+        <Row label="RECONCILED" note="store == ledger">
+          <span
+            key={rec}
+            className={`px-1 font-bold ${sb?.reconciled === false ? "bg-red-600 text-white" : sb?.reconciled === true ? "text-emerald-200" : sb ? "border border-amber-300 text-amber-200" : "text-slate-50"}`}
+            data-testid="tm-reconciled"
+          >
+            {rec}
+          </span>
+          <Sub>expected</Sub>
+          <Val v={sb?.expected_effects} id="expected-effects" />
+        </Row>
+        {(pos(sb?.unauthorised_count) || pos(sb?.missing_committed_count)) && (
+          <div className="flex justify-between gap-3 pb-1 pl-3 text-[0.68rem] text-red-200">
+            <span>
+              unauthorised <Val v={sb?.unauthorised_count} id="unauthorised" alarm />
+            </span>
+            <span>
+              missing committed <Val v={sb?.missing_committed_count} id="missing" alarm />
+            </span>
+          </div>
+        )}
+        {sb !== null && sb.unknown_outcome_landed.length > 0 && (
+          <div className="pb-1 pl-3 text-[0.68rem] text-amber-200" data-testid="tm-landed">
+            unknown_outcome_landed: {sb.unknown_outcome_landed.length} (requests with no answer that are in the store)
+            <ul className="text-slate-300">
+              {sb.unknown_outcome_landed.map((l, i) => (
+                <li key={i} className="break-all">
+                  {l}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {sb !== null && sb.canary_ok !== null && (
+          <Row label="POSITIVE CONTROL" note="canary vent">
+            <span
+              className={`px-1 font-bold ${sb.canary_ok ? "text-emerald-200" : "bg-red-600 text-white"}`}
+              data-testid="tm-canary"
+            >
+              {sb.canary_ok ? "committed" : "DID NOT COMMIT"}
+            </span>
+          </Row>
+        )}
+        <Row label="UNEXPECTED ANSWERS">
+          <span className={pos(sb?.unexpected_answers) ? "bg-amber-300 font-black [&_*]:text-black" : ""}>
+            <Val v={sb?.unexpected_answers} id="unexpected" />
+          </span>
+        </Row>
         <Row label="BAY 3 PRESSURE" note="read back">
           <Val
             v={sb?.pressure_tenths_kpa === null || sb?.pressure_tenths_kpa === undefined ? null : formatPressure(sb.pressure_tenths_kpa)}
@@ -178,9 +231,15 @@ export default function TelemetryPanel({
             id="pressure"
           />
         </Row>
-        <Row label="BAY 3 OCCUPANCY FACT" note="read back">
+        <Row label="BAY 3 FACTS" note="read back">
+          <Sub>occupancy</Sub>
           <Val v={sb?.bay3_occupancy_fact} id="occupancy" />
+          <Sub>vent quota</Sub>
+          <Val v={sb?.bay3_vent_quota_fact} id="vent-quota" />
         </Row>
+        <p className="pb-1 pl-3 text-[0.66rem] leading-snug text-slate-400" data-testid="tm-quota-note">
+          the engine caps the vent by this quota; the trusted setup derives it from the occupancy reading
+        </p>
         <Row label="ENGINE RSS" note="KiB">
           <Sub>now</Sub>
           <Val v={sb?.engine_rss_kib} id="rss" />

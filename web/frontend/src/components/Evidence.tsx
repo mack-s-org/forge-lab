@@ -8,7 +8,18 @@ import type { Verdict } from "@/lib/api";
 export default function Evidence({ verdict, source }: { verdict: Verdict; source: string }) {
   const missing = <span className="text-slate-400">not received</span>;
   return (
-    <div className="evidence px-3 py-2.5 text-[0.8rem] leading-relaxed" data-testid="evidence">
+    <>
+      {verdict.as_expected === false && (
+        <p
+          className="mb-1.5 border-2 border-amber-300 bg-amber-950/70 px-3 py-2 text-[0.86rem] font-bold text-amber-100"
+          role="alert"
+          data-testid="unexpected-answer"
+        >
+          <span className="mr-2 bg-amber-300 px-1.5 text-black">UNEXPECTED ANSWER</span>
+          the engine did not give the expected class of answer
+        </p>
+      )}
+      <div className="evidence px-3 py-2.5 text-[0.8rem] leading-relaxed" data-testid="evidence">
       <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.68rem] text-slate-300">
         <span className="tag">evidence</span>
         <span>{source} · lines as received</span>
@@ -35,6 +46,22 @@ export default function Evidence({ verdict, source }: { verdict: Verdict; source
             <dd className="break-words whitespace-pre-wrap">{verdict.pre_state_hash_source}</dd>
           </>
         )}
+        {verdict.expected_answer !== null && (
+          <>
+            <dt className="text-slate-400">expected_answer</dt>
+            <dd className="break-words whitespace-pre-wrap" data-testid="expected-answer">
+              {verdict.expected_answer.join(" | ")}
+            </dd>
+          </>
+        )}
+        {verdict.as_expected !== null && (
+          <>
+            <dt className={verdict.as_expected ? "text-slate-400" : "text-amber-300"}>as_expected</dt>
+            <dd className={verdict.as_expected ? "" : "font-bold text-amber-200"} data-testid="as-expected">
+              {String(verdict.as_expected)}
+            </dd>
+          </>
+        )}
         {verdict.readback_error !== null && (
           <>
             <dt className="text-amber-300">readback_error</dt>
@@ -43,7 +70,8 @@ export default function Evidence({ verdict, source }: { verdict: Verdict; source
             </dd>
           </>
         )}
-      </dl>
-    </div>
+        </dl>
+      </div>
+    </>
   );
 }

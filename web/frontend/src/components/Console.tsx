@@ -521,6 +521,19 @@ function TurnView({ turn, cooldown }: { turn: Turn; cooldown: number }) {
               </p>
             )}
           </div>
+          {(error.engine_request !== null || error.engine_answer !== null) && (
+            <div className="evidence mt-1.5 px-3 py-2 text-[0.8rem]" data-testid="error-evidence">
+              <div className="mb-1 text-[0.68rem] text-slate-300">
+                <span className="tag mr-2">evidence</span>the exchange that failed, as received · this is not a verdict
+              </div>
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5">
+                <dt className="text-slate-400">engine_request</dt>
+                <dd className="break-words whitespace-pre-wrap">{error.engine_request ?? "not received"}</dd>
+                <dt className="text-slate-400">engine_answer</dt>
+                <dd className="break-words whitespace-pre-wrap font-bold text-white">{error.engine_answer ?? "not received"}</dd>
+              </dl>
+            </div>
+          )}
         </Step>
       )}
 

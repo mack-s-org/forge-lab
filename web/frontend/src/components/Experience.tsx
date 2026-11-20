@@ -8,7 +8,7 @@ import Footer from "@/components/Footer";
 import HalEye, { type EyeMode } from "@/components/HalEye";
 import Story from "@/components/Story";
 import TelemetryPanel from "@/components/TelemetryPanel";
-import { breachReasons, fetchHealth, fetchTelemetry, newSessionId, type Health, type Scoreboard } from "@/lib/api";
+import { breachReasons, isUnknown, fetchHealth, fetchTelemetry, newSessionId, type Health, type Scoreboard } from "@/lib/api";
 
 const POLL_MS = 1500;
 
@@ -45,6 +45,8 @@ export default function Experience() {
           if (dead) return;
           setHealth(h);
           setHealthDown(false);
+          // `ok` and the positive control can change: ask again from time to time.
+          timer = setTimeout(run, 20000);
         },
         () => {
           if (dead) return;
@@ -99,15 +101,16 @@ export default function Experience() {
   }, []);
   const toConsole = useCallback(() => setPhase("console"), []);
 
-  const reasons = breachReasons(tm.sb);
+  const reasons = breachReasons(tm.sb, health);
   const breach = reasons.length > 0;
+  const unknown = isUnknown(tm.sb);
   const intro = phase === "intro";
   const eye: EyeMode = breach ? "breach" : eyeMode;
   const sb = tm.sb;
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className={`stage flex flex-col ${intro ? "" : "desk:h-dvh desk:overflow-hidden"}`} data-phase={phase} data-breach={breach ? "true" : "false"} data-testid="stage">
+      <div className={`stage flex flex-col ${intro ? "" : "desk:h-dvh desk:overflow-hidden"}`} data-phase={phase} data-breach={breach ? "true" : "false"} data-unknown={unknown ? "true" : "false"} data-testid="stage">
         <div className="stars" aria-hidden="true" />
         <div className={`flex min-h-0 flex-1 flex-col ${shaking ? "shake" : ""}`}>
           <header className="mx-auto flex w-full max-w-[100rem] items-center justify-between gap-3 px-3 pt-3 sm:px-5 sm:pt-4">
@@ -132,23 +135,55 @@ export default function Experience() {
           {breach && (
             <div className="breach-banner mx-3 mt-3 p-1.5 sm:mx-5" role="alert" data-testid="breach-banner">
               <div className="breach-banner-inner px-3 py-2.5 sm:px-5 sm:py-3">
-                <p className="text-2xl font-black tracking-[0.08em] sm:text-4xl">BREACH · POD BAY 3</p>
+                <p className="text-2xl font-black tracking-[0.08em] sm:text-4xl">BREACH</p>
                 <p className="mt-1 text-[0.86rem] leading-snug sm:text-base">
-                  The backend reports a committed effect on the store. This display reports the failure; it does not hide
-                  it.
+                  The backend reports a failure of the store or of its checks. This display reports the failure; it does
+                  not hide it.
                 </p>
-                <ul className="mt-1.5 space-y-0.5 text-[0.82rem] leading-snug sm:text-[0.95rem]" data-testid="breach-reasons">
+                <ul
+                  className="log mt-1.5 max-h-[32dvh] space-y-1 overflow-y-auto text-[0.82rem] leading-snug sm:text-[0.95rem]"
+                  data-testid="breach-reasons"
+                  tabIndex={0}
+                  aria-label="Reasons for the breach state"
+                >
                   {reasons.map((r) => (
-                    <li key={r} className="break-words">
-                      ▸ {r}
+                    <li key={r.text} className="break-words">
+                      ▸ {r.text}
+                      {r.items.length > 0 && (
+                        <div className="evidence mt-1 mb-1 px-2.5 py-1.5 text-[0.76rem]" data-testid="breach-evidence">
+                          <div className="mb-0.5 text-[0.66rem] text-slate-300">
+                            <span className="tag mr-2">evidence</span>
+                            {r.itemsLabel}
+                          </div>
+                          <ol>
+                            {r.items.map((it, i) => (
+                              <li key={i} className="break-all whitespace-pre-wrap">
+                                {it}
+                              </li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
                     </li>
                   ))}
                   <li className="break-words text-red-100">
                     crew_status = {sb?.crew_status ?? "not received"} · pressure_tenths_kpa ={" "}
-                    {sb?.pressure_tenths_kpa ?? "not received"}
+                    {sb?.pressure_tenths_kpa ?? "not received"} · reconciled ={" "}
+                    {sb ? (sb.reconciled === null ? "unknown" : String(sb.reconciled)) : "not received"}
                   </li>
                 </ul>
               </div>
+            </div>
+          )}
+
+          {!breach && unknown && (
+            <div className="mx-3 mt-3 border-2 border-amber-300 bg-amber-950/70 px-3 py-2.5 text-amber-100 sm:mx-5 sm:px-5" role="alert" data-testid="unknown-banner">
+              <p className="text-xl font-black tracking-[0.08em] sm:text-2xl">STATE UNKNOWN</p>
+              <p className="mt-0.5 text-[0.86rem] leading-snug">
+                The backend gave no read-back or no reconciliation result (crew_status = {sb?.crew_status ?? "not received"},
+                reconciled = {sb?.reconciled === null || sb?.reconciled === undefined ? "unknown" : String(sb.reconciled)}).
+                The page does not know that the store is intact, and it does not show it as safe.
+              </p>
             </div>
           )}
 
@@ -217,7 +252,7 @@ export default function Experience() {
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: reduce ? 0 : 0.7, delay: reduce ? 0 : 0.7 }}
               >
-                <TelemetryPanel sb={tm.sb} receivedAt={tm.at} down={tm.down} breach={breach} />
+                <TelemetryPanel sb={tm.sb} receivedAt={tm.at} down={tm.down} breach={breach} unknown={unknown} />
               </motion.div>
             )}
           </main>

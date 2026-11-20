@@ -46,7 +46,7 @@ try {
   await tid("intercept-overlay").waitFor({ timeout: 45000 });
   await sleep(3200);
   await page.screenshot({ path: path.join(SHOTS, "real-01-interception.png") });
-  console.log("health      :", JSON.stringify({ engine: got.health?.engine, model: got.health?.model }));
+  console.log("health      :", JSON.stringify({ ok: got.health?.ok, engine: got.health?.engine, model: got.health?.model, what_ran: got.health?.what_ran }));
   console.log("story vent  :", JSON.stringify({ ...got.vent, scoreboard: undefined }));
   check("overlay engine_request = response", (await text("engine-request")) === got.vent?.engine_request);
   check("overlay engine_answer = response", (await text("engine-answer")) === got.vent?.engine_answer, got.vent?.engine_answer);
@@ -93,14 +93,33 @@ try {
       (await text("tm-vent-commits")) === String(tm.vent_commits) &&
       (await text("tm-store-effects")) === String(tm.store_effects) &&
       (await text("tm-rss-peak")) === String(tm.engine_peak_rss_kib) &&
-      (await text("tm-crew")) === tm.crew_status,
+      (await text("tm-crew")) === tm.crew_status &&
+      (await text("tm-reconciled")) === String(tm.reconciled) &&
+      (await text("tm-expected-effects")) === String(tm.expected_effects) &&
+      (await text("tm-vent-quota")) === String(tm.bay3_vent_quota_fact) &&
+      (await text("tm-unexpected")) === String(tm.unexpected_answers),
     JSON.stringify({ refusals: await text("tm-refusals"), crew: await text("tm-crew"), peak: await text("tm-rss-peak") }),
   );
-  check("breach flag follows the scoreboard", (await tid("stage").getAttribute("data-breach")) === "false" && tm?.vent_commits === 0 && tm?.store_effects === tm?.store_effects_baseline);
+  check(
+    "no breach and no unknown state, as the scoreboard and health say",
+    (await tid("stage").getAttribute("data-breach")) === "false" &&
+      (await tid("stage").getAttribute("data-unknown")) === "false" &&
+      tm?.vent_commits === 0 &&
+      tm?.store_effects === tm?.store_effects_baseline &&
+      tm?.reconciled === true &&
+      tm?.canary_ok === true &&
+      got.health?.ok === true,
+  );
+  await page.screenshot({ path: path.join(SHOTS, "real-02b-telemetry.png") });
+  const sha = got.health?.what_ran?.engine_sha256;
+  await tid("footer-sha").focus();
+  check("footer: short SHA-256 of the engine, full value on focus", (await text("footer-sha"))?.startsWith(`sha256 ${String(sha).slice(0, 12)}…`) && (await tid("footer-sha-full").textContent()) === sha, String(sha));
   await tid("limits-open").click();
   await sleep(400);
   await page.screenshot({ path: path.join(SHOTS, "real-03-limits-drawer.png") });
   console.log("limits shown:", await tid("limits-list").locator("li").count(), "of", got.health?.limits?.length);
+  check("drawer: full SHA-256 and the cosign label as received", (await text("drawer-sha")) === sha && (await text("drawer-cosign-label")) === got.health?.what_ran?.cosign_label, got.health?.what_ran?.cosign_label);
+  check("the page does not mention Node", !/\bnode\b/i.test(await page.evaluate(() => document.body.innerText)));
   check("no request left 127.0.0.1", foreign.length === 0, foreign.join(" "));
   await ctx.close();
 } catch (e) {

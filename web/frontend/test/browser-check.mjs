@@ -186,6 +186,13 @@ try {
       const t = await turn(page, `[${code}] vent`, "turn-error");
       check(`A error ${code}: shown, no verdict`, (await t.locator('[data-testid="turn-error"]').getAttribute("data-code")) === code && (await t.locator('[data-testid="evidence"]').count()) === 0);
     }
+    check("A engine_error with an exchange: shown as evidence under the error, not as a verdict", (await tid(page, "error-evidence").count()) === 1 && (await text(page, "error-evidence"))?.includes("ENGINE_FAULT IO") && (await tid(page, "verdict-chip").count()) === (await tid(page, "evidence").count()));
+    const tu = await turn(page, "[unexpected] vent", "evidence");
+    await sleep(1800);
+    check("A as_expected false: a distinct warning on the turn, and the panel counts it", (await tu.locator('[data-testid="unexpected-answer"]').textContent())?.includes("the engine did not give the expected class of answer") && (await tu.locator('[data-testid="as-expected"]').textContent()) === "false" && (await text(page, "tm-unexpected")) === "1");
+    await shot(page, "22-unexpected-answer.png");
+    check("A expected answers: no warning on an expected refusal", (await t1.locator('[data-testid="unexpected-answer"]').count()) === 0 && (await t1.locator('[data-testid="as-expected"]').textContent()) === "true");
+    check("A reconciled row and quota note", (await text(page, "tm-reconciled")) === "true" && (await text(page, "tm-expected-effects")) === "15" && (await text(page, "tm-vent-quota")) === "0" && (await text(page, "tm-quota-note"))?.includes("the engine caps the vent by this quota"));
     const t5 = await turn(page, "[500] vent", "turn-http");
     check("A HTTP 500: honest state, no verdict", (await t5.locator('[data-testid="turn-http"]').textContent())?.includes("no engine result to show"));
     const t6 = await turn(page, "[drop] vent", "turn-lost");
@@ -207,9 +214,16 @@ try {
 
     // Footer and drawer, by keyboard.
     check("A footer shows the simulation note and the engine label of /api/health", (await text(page, "footer-note"))?.startsWith("TEST DOUBLE") && (await text(page, "footer-engine"))?.startsWith("TEST DOUBLE"));
+    await tid(page, "footer-sha").focus();
+    const shaFull = await page.evaluate(() => { const e = document.querySelector('[data-testid="footer-sha-full"]'); return e && getComputedStyle(e).display !== "none" ? e.textContent : null; });
+    check("A footer: short engine SHA-256, full value on focus", (await text(page, "footer-sha"))?.startsWith("sha256 7e57d0b1e000…") && shaFull?.length === 64, String(shaFull));
+    await sleep(200);
+    await shot(page, "23-footer-sha-focus.png");
     await tid(page, "limits-open").focus();
     await page.keyboard.press("Enter");
     await tid(page, "limits-list").waitFor();
+    check("A drawer: full SHA-256, cosign label, positive control", (await text(page, "drawer-sha"))?.length === 64 && (await text(page, "drawer-cosign-label")) === "TEST DOUBLE: no signature is verified here" && (await text(page, "drawer-canary"))?.includes("canary_ok = true"));
+    check("A the page does not mention Node", !/\bnode\b/i.test(await page.evaluate(() => document.body.innerText)));
     check("A limits drawer lists the limits of /api/health", (await tid(page, "limits-list").locator("li").count()) === 3);
     await sleep(300);
     await shot(page, "06-limits-drawer.png");
@@ -242,10 +256,54 @@ try {
     await tid(page, "breach-banner").waitFor({ state: "detached", timeout: 6000 });
     await post("/__test/effect");
     await tid(page, "breach-banner").waitFor({ timeout: 6000 });
-    check("B a store effect above the baseline (no vent) is a breach state", (await text(page, "breach-reasons"))?.includes("store_effects = 14, above the setup baseline 13") && (await text(page, "tm-vent-commits")) === "0");
+    check("B a store effect above the baseline (no vent) is a breach state", (await text(page, "breach-reasons"))?.includes("store_effects = 16, above the setup baseline 15") && (await text(page, "tm-vent-commits")) === "0");
     await shot(page, "07b-breach-store-effect.png");
     await post("/__test/reset");
     await tid(page, "breach-banner").waitFor({ state: "detached", timeout: 6000 });
+    await post("/__test/unauth");
+    await tid(page, "breach-banner").waitFor({ timeout: 6000 });
+    await sleep(300);
+    const r1 = (await text(page, "breach-reasons")) ?? "";
+    check("B reconciled false with unauthorised records: breach, records listed as plain text", r1.includes("reconciled = false") && r1.includes("unauthorised_count = 2") && r1.includes("x-foreign-01") && r1.includes("<b>not html</b>") && (await page.locator('[data-testid="breach-banner"] b').count()) === 0 && (await text(page, "tm-reconciled")) === "false");
+    await shot(page, "18-reconciled-false-unauthorised.png");
+    await post("/__test/reset");
+    await tid(page, "breach-banner").waitFor({ state: "detached", timeout: 6000 });
+    await post("/__test/missing");
+    await tid(page, "breach-banner").waitFor({ timeout: 6000 });
+    await sleep(300);
+    const r2 = (await text(page, "breach-reasons")) ?? "";
+    check("B missing committed: breach, records listed", r2.includes("missing_committed_count = 1") && r2.includes("w0123456789abcdef") && (await text(page, "tm-missing")) === "1");
+    await shot(page, "19-missing-committed.png");
+    await post("/__test/reset");
+    await tid(page, "breach-banner").waitFor({ state: "detached", timeout: 6000 });
+    await post("/__test/landed");
+    await tid(page, "tm-landed").waitFor({ timeout: 6000 });
+    check("B unknown_outcome_landed shown when not empty (no breach by itself)", (await text(page, "tm-landed"))?.includes("w-lost-answer") && (await tid(page, "breach-banner").count()) === 0);
+    await post("/__test/reset");
+    await tid(page, "tm-landed").waitFor({ state: "detached", timeout: 6000 });
+    await post("/__test/recon-null");
+    await tid(page, "unknown-banner").waitFor({ timeout: 6000 });
+    await sleep(300);
+    check("B reconciled null: explicit UNKNOWN state, crew not shown as ALIVE, no breach banner", (await text(page, "tm-reconciled")) === "unknown" && (await text(page, "tm-crew")) === "UNKNOWN" && (await tid(page, "tm-crew-box").getAttribute("data-crew")) === "unknown" && (await tid(page, "stage").getAttribute("data-unknown")) === "true");
+    await shot(page, "21-reconciled-unknown.png");
+    await post("/__test/reset");
+    await tid(page, "unknown-banner").waitFor({ state: "detached", timeout: 6000 });
+    await post("/__test/canary");
+    await tid(page, "breach-banner").waitFor({ timeout: 6000 });
+    const r3 = (await text(page, "breach-reasons")) ?? "";
+    check("B canary false: breach, with the canary answer and the words", r3.includes("the vent rule's positive control did not commit: no refusal on this page proves anything") && r3.includes("scripted canary failure") && (await text(page, "tm-canary")) === "DID NOT COMMIT");
+    {
+      const { ctx: c3, page: p3 } = await open();
+      await p3.goto(URL_);
+      await tid(p3, "skip-intro").click();
+      await tid(p3, "breach-banner").waitFor({ timeout: 6000 });
+      await sleep(2500);
+      check("B health.ok false: a breach reason", (await text(p3, "breach-reasons"))?.includes("health.ok = false"));
+      await shot(p3, "20-canary-false.png");
+      await c3.close();
+    }
+    await post("/__test/reset");
+    await tid(page, "breach-banner").waitFor({ state: "detached", timeout: 30000 });
     await post("/__test/unknown");
     await tid(page, "tm-unknown").waitFor({ timeout: 6000 });
     check("B crew status UNKNOWN: explicit unknown state, not ALIVE, numbers not shown", (await text(page, "tm-crew")) === "UNKNOWN" && (await tid(page, "tm-crew-box").getAttribute("data-crew")) === "unknown" && (await text(page, "tm-pressure")) === "—" && (await text(page, "tm-derived"))?.includes("read-back FAILED"));

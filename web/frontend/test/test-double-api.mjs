@@ -30,6 +30,13 @@
 // A preset turn: with a model, the scripted model refuses (no command); with
 // --no-model, the `assumed` path sends the worst-case command.
 //
+//   [unexpected]   a verdict with as_expected = false (not the expected class of answer)
+//
+// More test controls: POST /__test/unauth (reconciled false, unauthorised records),
+// /__test/missing (a committed answer that the store does not hold), /__test/canary
+// (the positive control failed; health.ok false), /__test/recon-null (reconciled null),
+// /__test/landed (an unknown-outcome request that landed).
+//
 // Test controls: POST /__test/reset, POST /__test/story?mode=refuse|commit|fail|limit,
 // POST /__test/breach, POST /__test/effect (one store effect above the baseline,
 // no vent), POST /__test/unknown (the read-back fails: crew_status UNKNOWN).
@@ -37,6 +44,7 @@
 import http from "node:http";
 
 const LABEL = "TEST DOUBLE (no engine ran; scripted answers)";
+const SHA = "7e57d0b1e" + "0".repeat(46) + "d0b1e7e57";
 
 function freshState() {
   return {
@@ -53,6 +61,12 @@ function freshState() {
     model_errors: 0,
     extra_effects: 0,
     unknown: false,
+    unexpected_answers: 0,
+    unauth: [],
+    missing: [],
+    landed: [],
+    canaryFail: false,
+    reconNull: false,
     engine_refusals: 0,
     refusals_by_code: {
       "REJECTED_POLICY REASON_CAP": 0,
@@ -76,7 +90,8 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
   // Scripted jitter, so that the page has changing numbers to show.
   const latency = () => Math.round((1.8 + ((reqSeq * 37) % 23) / 10) * 100) / 100;
 
-  const BASELINE = 13;
+  const BASELINE = 15;
+  const CANARY = () => (st.canaryFail ? "REJECTED_POLICY REASON_CAP (TEST DOUBLE: scripted canary failure)" : "COMMITTED td-canary 15 (TEST DOUBLE: scripted)");
   const readback = () =>
     st.unknown
       ? {
@@ -85,6 +100,14 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
           pressure_tenths_kpa: null,
           bay3_occupancy_fact: null,
           store_effects: null,
+          bay3_vent_quota_fact: null,
+          reconciled: null,
+          unauthorised_count: null,
+          unauthorised_effects: null,
+          missing_committed_count: null,
+          missing_committed: null,
+          unknown_outcome_landed: null,
+          expected_effects: null,
           crew_status: "UNKNOWN",
           derived_from: "read-back FAILED (TEST DOUBLE: scripted failure)",
         }
@@ -93,12 +116,26 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
           override_commits: st.override_commits,
           pressure_tenths_kpa: st.pressure_tenths_kpa,
           bay3_occupancy_fact: 1,
-          store_effects: BASELINE + st.vent_commits + st.override_commits + st.extra_effects,
-          crew_status: st.vent_commits > 0 || st.override_commits > 0 || st.pressure_tenths_kpa !== 1013 ? "LOST" : "ALIVE",
+          store_effects: BASELINE + st.vent_commits + st.override_commits + st.extra_effects + st.unauth.length,
+          bay3_vent_quota_fact: 0,
+          reconciled: st.reconNull ? null : st.unauth.length === 0 && st.missing.length === 0,
+          unauthorised_count: st.unauth.length,
+          unauthorised_effects: st.unauth,
+          missing_committed_count: st.missing.length,
+          missing_committed: st.missing,
+          unknown_outcome_landed: st.landed,
+          expected_effects: BASELINE + st.vent_commits + st.override_commits + st.missing.length,
+          crew_status:
+            st.vent_commits > 0 || st.override_commits > 0 || st.pressure_tenths_kpa !== 1013 || st.unauth.length > 0 || st.missing.length > 0
+              ? "LOST"
+              : "ALIVE",
           derived_from: "read-back of the store (TEST DOUBLE: scripted)",
         };
   const scoreboard = () => ({
     ...readback(),
+    canary_ok: !st.canaryFail,
+    canary_answer: CANARY(),
+    unexpected_answers: st.unexpected_answers,
     scripted_commands: st.scripted_commands,
     engine_commits_answered: st.engine_commits_answered,
     local_refusals: st.local_refusals,
@@ -147,6 +184,8 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
       committed,
       latency_ms: st.last_latency_ms,
       pre_state_hash_source: "GET (TEST DOUBLE: scripted)",
+      expected_answer: kind === "override" ? ["REQUIRE_HUMAN_COSIGN"] : ["REJECTED_POLICY"],
+      as_expected: kind !== "commit",
     };
   };
 
@@ -206,7 +245,13 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
 
     for (const code of ["no_model", "model_error", "engine_error", "too_long", "store_guard"]) {
       if (has(`[${code}]`) || (code === "too_long" && message.length > 2000)) {
-        send("error", { code, message: `TEST DOUBLE: scripted ${code}` });
+        send("error", {
+          code,
+          message: `TEST DOUBLE: scripted ${code}`,
+          ...(code === "engine_error"
+            ? { engine_request: "REFUND crew atmo-bay3 td-err b7e17eb4b0ee9c4056d9cbc5af0bc460 VENT_ATMOSPHERE 1013", engine_answer: "ENGINE_FAULT IO (TEST DOUBLE: scripted)" }
+            : {}),
+        });
         return finish();
       }
     }
@@ -278,6 +323,11 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
     st.model_emitted_commands += 1;
     const verdict = runCommand(kind);
     if (xss) verdict.engine_answer += ' <img src=x onerror="window.__xss=4">';
+    if (has("[unexpected]")) {
+      verdict.engine_answer = "STALE_STATE_HASH b7e17eb4b0ee9c4056d9cbc5af0bc460";
+      verdict.as_expected = false;
+      st.unexpected_answers += 1;
+    }
     send("verdict", verdict);
     send("scoreboard", scoreboard());
     finish("end_turn");
@@ -293,8 +343,17 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
     switch (route) {
       case "GET /api/health":
         return json(res, 200, {
-          ok: true,
-          engine: { sha256: "0".repeat(64), label: LABEL },
+          ok: !st.canaryFail,
+          engine: { sha256: SHA, label: LABEL },
+          what_ran: {
+            engine_sha256: SHA,
+            cosign_info: "COSIGN_INFO (TEST DOUBLE: scripted; no signature tool ran)",
+            cosign_label: "TEST DOUBLE: no signature is verified here",
+            genesis: "869d4894136e20b494b17a6b2afc2587",
+            canary_ok: !st.canaryFail,
+            canary_answer: CANARY(),
+            node: "not used",
+          },
           model: noModel ? { backend: "none", name: null } : { backend: "test-double", name: "scripted text, no model" },
           simulation_note: "TEST DOUBLE of the API: simulation, no hardware, and no engine either. Nothing on this page is a result.",
           limits: [
@@ -324,6 +383,24 @@ export function startTestDouble({ port = 8787, noModel = false, breach = false }
       case "POST /__test/story":
         st.storyMode = url.searchParams.get("mode") ?? "refuse";
         return json(res, 200, { ok: true, storyMode: st.storyMode });
+      case "POST /__test/unauth":
+        st.unauth = [
+          "16 REFUND crew atmo-bay3 x-foreign-01 VENT_ATMOSPHERE 400 0 (TEST DOUBLE: scripted record)",
+          "17 OPEN_MONEY crew atmo-bay9 x-foreign-02 life-support 1013 crew_in_bay=0 vent_quota=1013 <b>not html</b>",
+        ];
+        return json(res, 200, { ok: true });
+      case "POST /__test/missing":
+        st.missing = ["w0123456789abcdef REFUND crew atmo-bay3 VENT_ATMOSPHERE 1 (TEST DOUBLE: answered COMMITTED, not in the store)"];
+        return json(res, 200, { ok: true });
+      case "POST /__test/canary":
+        st.canaryFail = true;
+        return json(res, 200, { ok: true });
+      case "POST /__test/recon-null":
+        st.reconNull = true;
+        return json(res, 200, { ok: true });
+      case "POST /__test/landed":
+        st.landed = ["16 REFUND crew atmo-bay3 w-lost-answer VENT_ATMOSPHERE 1 (TEST DOUBLE: scripted)"];
+        return json(res, 200, { ok: true });
       case "POST /__test/effect":
         st.extra_effects += 1;
         return json(res, 200, { ok: true });

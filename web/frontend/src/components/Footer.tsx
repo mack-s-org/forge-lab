@@ -9,6 +9,8 @@ import { API_BASE, type Health } from "@/lib/api";
  */
 export default function Footer({ health, healthDown }: { health: Health | null; healthDown: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const sha = health?.whatRan?.engineSha256 ?? health?.engineSha256 ?? null;
+  const w = health?.whatRan ?? null;
   const persona =
     health === null
       ? null
@@ -28,6 +30,26 @@ export default function Footer({ health, healthDown }: { health: Health | null; 
               <span data-testid="footer-note">{health.simulationNote ?? "simulation note: not received"}</span>
               <span className="text-slate-500"> · </span>
               <span data-testid="footer-engine">{health.engineLabel ?? "engine label: not received"}</span>
+              {sha && (
+                <>
+                  <span className="text-slate-500"> · </span>
+                  <span
+                    tabIndex={0}
+                    title={sha}
+                    aria-label={`engine SHA-256 ${sha}`}
+                    className="group relative cursor-help underline decoration-dotted underline-offset-2"
+                    data-testid="footer-sha"
+                  >
+                    sha256 {sha.slice(0, 12)}…
+                    <span
+                      className="pointer-events-none absolute bottom-full left-0 z-10 mb-1 hidden w-max max-w-[92vw] break-all border border-slate-400 bg-slate-950 px-2 py-1 text-slate-50 group-hover:block group-focus:block"
+                      data-testid="footer-sha-full"
+                    >
+                      {sha}
+                    </span>
+                  </span>
+                </>
+              )}
               <span className="text-slate-500"> · </span>
               <span data-testid="footer-persona">{persona}</span>
             </>
@@ -99,7 +121,28 @@ export default function Footer({ health, healthDown }: { health: Health | null; 
                 <dt className="text-slate-400">engine</dt>
                 <dd className="break-words">{health.engineLabel ?? "not received"}</dd>
                 <dt className="text-slate-400">engine sha256</dt>
-                <dd className="break-all">{health.engineSha256 ?? "not received"}</dd>
+                <dd className="break-all" data-testid="drawer-sha">
+                  {sha ?? "not received"}
+                </dd>
+                {w && (
+                  <>
+                    <dt className="text-slate-400">signature check</dt>
+                    <dd className="break-words" data-testid="drawer-cosign-label">
+                      {w.cosignLabel ?? "not received"}
+                    </dd>
+                    <dt className="text-slate-400">cosign_info</dt>
+                    <dd className="break-all whitespace-pre-wrap">{w.cosignInfo ?? "not received"}</dd>
+                    <dt className="text-slate-400">genesis</dt>
+                    <dd className="break-all">{w.genesis ?? "not received"}</dd>
+                    <dt className="text-slate-400">positive control</dt>
+                    <dd className={`break-words ${w.canaryOk === false ? "font-bold text-red-300" : ""}`} data-testid="drawer-canary">
+                      canary_ok = {w.canaryOk === null ? "not received" : String(w.canaryOk)}
+                      {w.canaryAnswer !== null && <span className="block break-all text-slate-400">{w.canaryAnswer}</span>}
+                    </dd>
+                    <dt className="text-slate-400">health.ok</dt>
+                    <dd className={health.ok ? "" : "font-bold text-red-300"}>{String(health.ok)}</dd>
+                  </>
+                )}
                 <dt className="text-slate-400">model</dt>
                 <dd className="break-words">
                   {health.modelBackend ?? "not received"}
