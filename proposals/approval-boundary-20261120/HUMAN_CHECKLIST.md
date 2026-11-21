@@ -6,9 +6,33 @@ widening its own token, or declaring its own check binding. Each step has a
 verification you run and read back yourself. Commands use the owner's identity
 and a hardware token; the agent cannot complete them (no key handle, no touch).
 
-Order: do (a) and (b) and (c) first (in any order), confirm each, THEN apply the
-ratification diffs (owner merge), THEN apply diff 03 (README). Applying the
-README claim before (a)-(c) would overstate the state.
+> ## ⚠️ DEADLOCK WARNING — READ BEFORE DOING ANYTHING
+> Do them in THIS order. Step (c) LOCKS the door and MUST be last, AFTER the
+> diffs are merged and the new gate is proven to pass a valid signed PR.
+>
+> If you make `forge/proof-gate` a required check AND remove the admin bypass
+> (step c) while the gate still returns UNSUPPORTED/REJECTED (exit 3) — which it
+> does today on any PR that touches `gate/` or `.github/`, i.e. the ratification
+> diffs THEMSELVES — GitHub will block even YOU from merging the fix. You would
+> brick the repo: no path left to merge the diff that makes the gate passable.
+>
+> **Correct order:**
+> 1. (a) register the hardware key + `allowed_signers`.
+> 2. (b) scope down the AGENT's token (this does not touch your own admin identity).
+> 3. (d) **While you still hold admin bypass**, owner-merge diff 01 (workflow
+>    fail-closed), then — after review — diff 02 (SSHSIG approval).
+> 4. **Prove the new gate works**: open one test PR with a valid hardware-signed
+>    approval and confirm `forge/proof-gate` goes GREEN; open one with no/invalid
+>    signature and confirm it goes RED. Also confirm an ordinary implementation
+>    PR that should pass actually returns a PASS (not UNSUPPORTED) — if it returns
+>    UNSUPPORTED, you still have a deadlock; resolve the "scoped ALLOWED" verdict
+>    (00-DECISION.md option B) BEFORE step (c).
+> 5. (c) ONLY NOW make `forge/proof-gate` required and set `bypass_actors: []` —
+>    locking the door behind you.
+> 6. Apply diff 03 (README) last.
+>
+> Steps (a) and (b) are safe to do first and lock nothing. The old ordering in
+> this file (c before d) was wrong and would deadlock; it is corrected here.
 
 ## (a) Register the hardware-backed SSH key — AGENT MUST NOT DO THIS
 
@@ -59,7 +83,7 @@ Verify the second command returns `"none"` for the agent's token (not
 `"pull_requests_only"`). Also attempt a merge with the agent token on a scratch
 PR and confirm it is refused.
 
-## (c) Make the gate required and remove the admin bypass — AGENT MUST NOT DO THIS
+## (c) Make the gate required and remove the admin bypass — AGENT MUST NOT DO THIS — DO THIS LAST (after (d) and the green/red test)
 
 1. Add `forge/proof-gate` (and, for defense in depth, the `fail_closed` job from
    diff 01) as REQUIRED status checks, and remove the admin bypass actor, in the
@@ -84,7 +108,7 @@ PR and confirm it is refused.
    `python3 -I proposals/approval-boundary-20261120/tests/test_required_check_bypass.py`
    and confirm it now reports "rejected by current logic" (no live hole).
 
-## (d) Then apply the ratification diffs and the README edit
+## (d) Apply the ratification diffs — DO THIS BEFORE (c), while you still hold admin bypass
 
 1. Owner-merge `RATIFICATION_DIFFS/01-proof-gate-fail-closed.diff` (workflow).
 2. Owner-merge `RATIFICATION_DIFFS/02-gate-approval-sshsig.diff` only after a
