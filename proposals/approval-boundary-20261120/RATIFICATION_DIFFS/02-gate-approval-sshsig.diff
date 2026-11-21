@@ -1,0 +1,140 @@
+diff --git a/gate/approval.py b/gate/approval.py
+index 52a05e82..de909ff4 100644
+--- a/gate/approval.py
++++ b/gate/approval.py
+@@ -10,7 +10,10 @@ Two exact-bytes paths exist. Both read ONLY the trusted base checkout; nothing i
+    files replaced (one pass).
+ """
+ 
++import json
++import os
+ import re
++import subprocess
+ 
+ from common import Rejected, digest, read_json
+ 
+@@ -25,6 +28,94 @@ PR_GATE_FILES = ('gate/incremental.py', 'gate/approval.py', 'gate/ratification.p
+ CONTROL_PREFIX = 'bugs/'
+ SHA256 = re.compile('[0-9a-f]{64}')
+ 
++# --- Section 3: unforgeable human approval (DRAFT/UNVERIFIED) ---------------
++# An approval or ratification record is authoritative ONLY if the owner signed
++# its canonical statement with a key on governance/allowed_signers, verified by
++# /usr/bin/ssh-keygen -Y verify. governance/ is outside RATIFIABLE_PREFIXES, so
++# allowed_signers and the signature store already change only by the owner's
++# explicit merge; no Tier-0 ratification can touch them.
++SSH_KEYGEN = '/usr/bin/ssh-keygen'
++SIG_NAMESPACE = 'forge-approval-v1'
++ALLOWED_SIGNERS = 'governance/allowed_signers'
++SIG_DIR = 'governance/approvals-sig'
++
++
++def _open_regular(root, relative, label):
++    """O_NOFOLLOW + fstat discipline (reused from the native-cosign work).
++    Open without following a final symlink, confirm a regular file on the same
++    device/inode after open, and confirm the resolved path is inside root."""
++    if not isinstance(relative, str) or not relative or relative.startswith('/') or '..' in relative.split('/'):
++        raise Rejected(label + ': signature path is not a plain relative path')
++    path = root / relative
++    try:
++        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0))
++    except OSError:
++        raise Rejected(label + ': signature file is missing or a symlink: ' + relative)
++    try:
++        st = os.fstat(fd)
++        import stat as _stat
++        if not _stat.S_ISREG(st.st_mode):
++            raise Rejected(label + ': signature file is not a regular file: ' + relative)
++        if not path.resolve().is_relative_to(root.resolve()):
++            raise Rejected(label + ': signature file is outside the base checkout: ' + relative)
++        data = os.read(fd, 1 << 20)
++        st2 = os.fstat(fd)
++        if (st.st_ino, st.st_dev) != (st2.st_ino, st2.st_dev):
++            raise Rejected(label + ': signature file changed under us: ' + relative)
++    finally:
++        os.close(fd)
++    return data
++
++
++def _approval_statement(kind, record):
++    """The exact bytes the owner signs. Canonical JSON, order-independent."""
++    statement = {
++        'schema_version': 1,
++        'namespace': SIG_NAMESPACE,
++        'repository': 'mack-dot/forge',
++        'kind': kind,
++        'intent': record['intent'],
++        'base_inputs': record['base_inputs'],
++        'approved_inputs': record['approved_inputs'],
++        'proposal': record['proposal'],
++        'proposal_sha256': record['proposal_sha256'],
++        'proposal_revision': record.get('proposal_revision', ''),
++        'end_to_end': False,
++    }
++    return json.dumps(statement, sort_keys=True, separators=(',', ':')).encode('utf-8')
++
++
++def _require_signature(root, kind, record, record_id, base_inputs, approved_inputs):
++    """Hard refusal if the record's hashes matched this change but the owner
++    signature over its canonical statement is missing or does not verify."""
++    signers = root / ALLOWED_SIGNERS
++    if signers.is_symlink() or not signers.is_file():
++        raise Rejected('APPROVAL_SIGNATURE: governance/allowed_signers is missing from the trusted base')
++    signer_id = record.get('signer_id')
++    if not isinstance(signer_id, str) or not signer_id or not signer_id.isprintable():
++        raise Rejected('APPROVAL_SIGNATURE: the record names no signer_id')
++    if not isinstance(record.get('intent'), str) or not record['intent'].strip():
++        raise Rejected('APPROVAL_SIGNATURE: the record carries no human intent statement')
++    merged = dict(record)
++    merged['base_inputs'] = base_inputs
++    merged['approved_inputs'] = approved_inputs
++    statement = _approval_statement(kind, merged)
++    sig_bytes = _open_regular(root, SIG_DIR + '/' + record_id + '.sig', 'APPROVAL_SIGNATURE')
++    # ssh-keygen -Y verify needs the signature as a file path and the signed
++    # bytes on stdin; -I pins the expected signer identity.
++    import tempfile
++    with tempfile.NamedTemporaryFile('wb', delete=True) as sig_file:
++        sig_file.write(sig_bytes)
++        sig_file.flush()
++        child = subprocess.run([SSH_KEYGEN, '-Y', 'verify', '-f', str(signers),
++                                '-I', signer_id, '-n', SIG_NAMESPACE, '-s', sig_file.name],
++                               input=statement, capture_output=True)
++    if child.returncode != 0:
++        raise Rejected('APPROVAL_SIGNATURE: owner signature does not verify for ' + record_id
++                       + ': ' + child.stderr.decode('utf-8', 'replace').strip())
++    return {'signer_id': signer_id, 'statement_sha256': digest(statement),
++            'signature': (SIG_DIR + '/' + record_id + '.sig')}
++
+ 
+ def _ratifiable(name):
+     lowered = name.lower()      # also on a file system that ignores letter case
+@@ -54,12 +145,15 @@ def _spec_approval(root, trusted, proposed):
+             if (proposal.is_symlink() or not proposal.resolve().is_relative_to(root.resolve())
+                     or digest(proposal.read_bytes()) != record['proposal_sha256']):
+                 raise Rejected('APPROVAL_BINDING: trusted proposal differs from the approved text')
++            signature = _require_signature(root, 'spec_approval', record, record['id'],
++                                           record['base_inputs'], record['approved_inputs'])
+             return {'record': path.relative_to(root).as_posix(),
+                     'record_sha256': digest(path.read_bytes()),
+                     'proposal_revision': record['proposal_revision'],
+                     'proposal_sha256': record['proposal_sha256'],
+                     'base_inputs': record['base_inputs'],
+-                    'approved_inputs': record['approved_inputs']}
++                    'approved_inputs': record['approved_inputs'],
++                    'signature': signature}
+     return None
+ 
+ 
+@@ -137,7 +231,11 @@ def _gate_ratification(root, trusted, proposed, changed, candidate):
+         proposal = _trusted_file(root, record.get('proposal'), 'RATIFICATION_BINDING')
+         if digest(proposal.read_bytes()) != record.get('proposal_sha256'):
+             raise Rejected('RATIFICATION_BINDING: trusted proposal differs from the ratified text')
+-        return {'kind': 'gate_ratification', 'tier': 0,
++        base_inputs = {name: files[name]['old_sha256'] for name in changed if files[name]['old_sha256']}
++        approved_inputs = {name: files[name]['new_sha256'] for name in changed if files[name]['new_sha256']}
++        signature = _require_signature(root, 'gate_ratification', record, record['id'],
++                                       base_inputs, approved_inputs)
++        return {'kind': 'gate_ratification', 'tier': 0, 'signature': signature,
+                 'record': path.relative_to(root).as_posix(),
+                 'record_sha256': digest(path.read_bytes()),
+                 'proposal_sha256': record['proposal_sha256'],

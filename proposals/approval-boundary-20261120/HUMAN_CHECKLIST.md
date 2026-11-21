@@ -1,0 +1,102 @@
+# Human-only checklist (owner)
+
+These steps establish the cage. The agent must NEVER do (a), (b), or (c): doing
+so would be the agent certifying its own cage — registering its own key,
+widening its own token, or declaring its own check binding. Each step has a
+verification you run and read back yourself. Commands use the owner's identity
+and a hardware token; the agent cannot complete them (no key handle, no touch).
+
+Order: do (a) and (b) and (c) first (in any order), confirm each, THEN apply the
+ratification diffs (owner merge), THEN apply diff 03 (README). Applying the
+README claim before (a)-(c) would overstate the state.
+
+## (a) Register the hardware-backed SSH key — AGENT MUST NOT DO THIS
+
+1. Create an `ed25519-sk` key in the Secure Enclave / on a hardware token, with
+   touch and PIN required:
+   ```
+   ssh-keygen -t ed25519-sk -O resident -O verify-required -C forge-owner \
+     -f ~/.ssh/forge_owner_sk
+   ```
+2. Add the PUBLIC key to the repo whitelist file `governance/allowed_signers`
+   (create it if absent), in the allowed-signers format:
+   ```
+   forge-owner sk-ssh-ed25519@openssh.com AAAA...   # the .pub contents, one line
+   ```
+   Commit it via a normal owner merge (it is outside the ratifiable prefixes, so
+   only your merge puts it on main).
+3. **Self-test** that signing then verifying round-trips with the namespace the
+   gate uses:
+   ```
+   printf 'selftest' > /tmp/s.txt
+   ssh-keygen -Y sign -f ~/.ssh/forge_owner_sk -n forge-approval-v1 /tmp/s.txt   # touch+PIN
+   ssh-keygen -Y verify -f governance/allowed_signers -I forge-owner \
+     -n forge-approval-v1 -s /tmp/s.txt.sig < /tmp/s.txt
+   ```
+   Verify: the last command prints `Good "forge-approval-v1" signature...` and
+   exits 0. Confirm the key really needs touch: a signing attempt with the token
+   unplugged / no touch must FAIL.
+
+## (b) Scope down the agent's GitHub token — AGENT MUST NOT DO THIS
+
+Replace the agent's broad token with a fine-grained personal access token whose
+repository permissions are:
+
+- **Contents: Read and write** (push branches),
+- **Pull requests: Read and write** (open PRs),
+- **Metadata: Read** (required),
+- **Administration: No access** (cannot edit rulesets),
+- no permission that grants merge to a protected branch, and the token's user
+  must NOT be an org/repo admin for `mack-dot/forge` (so it is not a bypass
+  actor). Merge to `main` is the owner's act.
+
+Verify:
+```
+gh auth status                       # confirm the active token is the scoped one
+gh api repos/mack-dot/forge/rulesets/26065125 --jq '.current_user_can_bypass'
+```
+Verify the second command returns `"none"` for the agent's token (not
+`"pull_requests_only"`). Also attempt a merge with the agent token on a scratch
+PR and confirm it is refused.
+
+## (c) Make the gate required and remove the admin bypass — AGENT MUST NOT DO THIS
+
+1. Add `forge/proof-gate` (and, for defense in depth, the `fail_closed` job from
+   diff 01) as REQUIRED status checks, and remove the admin bypass actor, in the
+   `protect-main` ruleset. Read the current ruleset first:
+   ```
+   gh api repos/mack-dot/forge/rulesets/26065125 > ruleset.json
+   ```
+   Edit `ruleset.json`: (i) append to `rules` a
+   `{"type":"required_status_checks","parameters":{"required_status_checks":
+   [{"context":"forge/proof-gate"}],"strict_required_status_checks_policy":true}}`
+   rule; (ii) set `"bypass_actors": []`. Then:
+   ```
+   gh api -X PUT repos/mack-dot/forge/rulesets/26065125 --input ruleset.json
+   ```
+2. **Verify, read back:**
+   ```
+   gh api repos/mack-dot/forge/rulesets/26065125 \
+     --jq '{checks: [.rules[]|select(.type=="required_status_checks")
+            |.parameters.required_status_checks[].context], bypass: .bypass_actors}'
+   ```
+   Confirm `checks` contains `forge/proof-gate` and `bypass` is `[]`. Then run
+   `python3 -I proposals/approval-boundary-20261120/tests/test_required_check_bypass.py`
+   and confirm it now reports "rejected by current logic" (no live hole).
+
+## (d) Then apply the ratification diffs and the README edit
+
+1. Owner-merge `RATIFICATION_DIFFS/01-proof-gate-fail-closed.diff` (workflow).
+2. Owner-merge `RATIFICATION_DIFFS/02-gate-approval-sshsig.diff` only after a
+   fresh-context review and the fixtures in `tests/test_signature_required.py`
+   pass (it is DRAFT/UNVERIFIED). Re-approve or grandfather the existing
+   `gate/approvals/*.json` and `governance/gate-ratifications/*.json` under the
+   signed scheme.
+3. Apply `RATIFICATION_DIFFS/03-readme-governance.diff` LAST, once (a)-(c) and
+   step 1-2 are done, so the README's "now enforced" statement is true.
+
+## What the agent may do (for contrast)
+
+Propose spec/impl changes, push branches, open PRs, and produce signed-statement
+drafts for you to sign. It may never sign, merge to `main`, edit the ruleset,
+edit `governance/allowed_signers`, or widen its own token.

@@ -1,0 +1,33 @@
+diff --git a/.github/workflows/proof-gate.yml b/.github/workflows/proof-gate.yml
+index c505b799..09dcc839 100644
+--- a/.github/workflows/proof-gate.yml
++++ b/.github/workflows/proof-gate.yml
+@@ -83,3 +83,28 @@ jobs:
+         env:
+           GH_TOKEN: ${{ github.token }}
+         run: python gate/post_pr_report.py
++
++  fail_closed:
++    # Fail-closed sentinel: a verdict is ALWAYS posted. If verify did not
++    # succeed, or report was skipped/failed (e.g. pr_check.py crashed before
++    # report_ready), post forge/proof-gate = failure and fail this check.
++    # Make BOTH forge/proof-gate AND this job required, non-bypassable checks.
++    needs: [verify, report]
++    if: always()
++    runs-on: ubuntu-22.04
++    permissions:
++      statuses: write
++    steps:
++      - name: Post a failing status when verification did not clearly pass
++        if: needs.verify.result != 'success' || needs.report.result != 'success'
++        env:
++          GH_TOKEN: ${{ github.token }}
++          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
++          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
++        run: |
++          gh api -X POST "repos/${{ github.repository }}/statuses/${HEAD_SHA}" \
++            -f state=failure -f context=forge/proof-gate \
++            -f target_url="${RUN_URL}" \
++            -f description="Fail-closed: verification did not complete with a pass"
++          echo "fail-closed: verify=${{ needs.verify.result }} report=${{ needs.report.result }}" >&2
++          exit 1

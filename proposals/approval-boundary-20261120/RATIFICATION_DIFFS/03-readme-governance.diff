@@ -1,0 +1,31 @@
+diff --git a/README.md b/README.md
+index 07f8ed1e..ee01be52 100644
+--- a/README.md
++++ b/README.md
+@@ -1,15 +1,17 @@
+ # Forge
+ 
+ **The aim: LLMs propose, checkers dispose, and humans approve intent
+-(specs), not code.** This is an aim, not the present state. Today no
+-approval channel exists that an agent cannot forge (link S1 is MISSING),
+-and nothing enforces protected-path approval on `main` (`main` is not
+-protected; links E2 and E4 are MISSING; blocker 5 "Enforcement does not
+-exist"). Sources:
+-[TOP_LEVEL_GRAPH.md](proposals/m1b-mission-20261119/TOP_LEVEL_GRAPH.md)
+-(S1, E2, E4, blocker 5) and
+-[the graph refresh](proposals/m1b-mission-20261119/TOP_LEVEL_GRAPH_REFRESH_20261119.md)
+-(E2, E4).
++(specs), not code.** Approval of a protected change is an SSHSIG by a
++hardware-bound owner key on `governance/allowed_signers`, verified by the
++merge gate with `ssh-keygen -Y verify`; `main` is protected by the
++`protect-main` ruleset with `forge/proof-gate` as a required,
++non-bypassable check and no admin bypass. An agent can propose and push
++branches but cannot self-approve, merge to `main`, or edit the ruleset.
++The design and its verified basis:
++[approval boundary](proposals/approval-boundary-20261120/DESIGN.md).
++Replaces the earlier "no channel an agent cannot forge / `main` is not
++protected" statement; apply this edit ONLY after the human checklist
++(key, token scope, ruleset) is complete, or it would overstate the state.
+ 
+ Forge is a research prototype, licensed under Apache-2.0 (see `LICENSE`;
+ the repository is private at the time of this text).
