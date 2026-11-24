@@ -1,0 +1,81 @@
+# Link V5: Independent Fresh-Runner Linux CI Replay Workflow
+# Additive workflow (does NOT touch protected .github/workflows/proof-gate.yml).
+# Replays on fresh GitHub-hosted Linux runners:
+#   - X5 + V2 + X10 static loader-free Linux ARM64 ELF rebuild, ELF/slice/3-syscall verification,
+#     8 live refund vectors, live resource-stop exit-2 test, and 5 planted negative controls (ubuntu-24.04-arm)
+#   - U7 automated SIGKILL mid-write + 63 torn-tail + 11 ratchet + fault-fsync + mutated-sink negative controls
+#   - V4 pinned HOL4 definition closure manifest + all planted tamper negative controls
+#   - X15 fail-closed caller controls + X16 M1-gated signer fake-M1 negative controls
+#   - Dafny 4.11.0 zero-axiom proofs (S3a LinkedRefund, X15 M1FailClosedCaller, U7 StorageCrashContract)
+
+name: m1-e2e-independent-replay
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'impl/M1FailClosedCaller.dfy'
+      - 'impl/StorageCrashContract.dfy'
+      - 'proposals/x5-v2-linux-static-elf/**'
+      - 'proposals/m1b-mission-20261119/proofs/**'
+      - 'scripts/exit_v4_proof_closure.py'
+      - 'scripts/exit_x5_v2_linux_elf.py'
+      - 'scripts/exit_x15_x16.py'
+      - 'scripts/exit_u7_crash_recovery.py'
+      - 'src/silicon_sink/sink.rs'
+      - '.github/workflows/m1-e2e-replay.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  linux-arm64-static-elf-and-u7:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout clean tree
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Rebuild static loader-free Linux ARM64 ELF from source (X5+V2+X10)
+        working-directory: proposals/x5-v2-linux-static-elf
+        run: |
+          gcc -static -nostdlib -fno-pie -no-pie -ffreestanding -fno-builtin \
+              -fno-stack-protector -O2 -Wl,--build-id=none \
+              linux_minimal_start.S linux_minimal_ffi.c refund.S \
+              -o /tmp/rebuilt-refund-linux-arm64-static
+          sha256sum /tmp/rebuilt-refund-linux-arm64-static
+
+      - name: Verify rebuilt static ELF structure, HOL4 slices, 3 syscalls, 8 live vectors, resource stop exit=2, and 5 negative controls
+        run: |
+          python3 scripts/exit_x5_v2_linux_elf.py --elf /tmp/rebuilt-refund-linux-arm64-static
+          python3 scripts/exit_x5_v2_linux_elf.py
+
+      - name: Replay V4 pinned HOL4 definition closure offline controls
+        if: hashFiles('scripts/exit_v4_proof_closure.py') != ''
+        run: python3 scripts/exit_v4_proof_closure.py --case controls
+
+  dafny-and-u7-crash-recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout clean tree
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Install pinned Dafny 4.11.0 (Linux x64)
+        run: |
+          mkdir -p .toolchain/dafny-4.11.0
+          curl -fsSL -o /tmp/dafny.zip https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-20.04.zip
+          unzip -q /tmp/dafny.zip -d .toolchain/dafny-4.11.0
+          .toolchain/dafny-4.11.0/dafny/dafny --version
+
+      - name: Replay S3a zero-axiom LinkedRefund closure + 8 negative controls + False0 control
+        if: hashFiles('proposals/m1b-mission-20261119/proofs/linked-refund/run_check.py') != ''
+        run: python3 proposals/m1b-mission-20261119/proofs/linked-refund/run_check.py
+
+      - name: Replay U7 Dafny storage crash contract + real SIGKILL/torn-tail/fsync Linux suite
+        if: hashFiles('scripts/exit_u7_crash_recovery.py') != ''
+        run: python3 scripts/exit_u7_crash_recovery.py
+
+      - name: Replay X15 Dafny fail-closed caller + X16 signer negative controls
+        if: hashFiles('scripts/exit_x15_x16.py') != ''
+        run: |
+          npm ci --ignore-scripts
+          python3 scripts/exit_x15_x16.py

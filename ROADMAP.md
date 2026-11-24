@@ -28,6 +28,23 @@ request 40 its files are in `results/stage6-epoch1` and
 there. The files under `results/stage6` are the run of 2026-11-18 for
 the present gate bytes.
 
+## M1-B end-to-end verification push (8 additive `feat/*` branches from `origin/main` `b0fe292d4`, 2026-11-24) — U932
+
+CURRENT none; M1-B OPEN; Stage 12 unauthorized; `end_to_end=false`.
+Not a stage. Eight additive `feat/*` branches from `origin/main` `b0fe292d4`. Zero protected paths changed (`gate/`, `spec/`, `spec.lock`, `toolchain/`, `governance/`, `.github/workflows/proof-gate.yml`). Nothing pushed or merged by the agent. All actual exit codes below were measured on one machine (`darwin/arm64` + native `linux/arm64` Docker `alpine:3`), with clean-clone replays per branch.
+
+| EXIT command/check | Actual exit/result | Result |
+| --- | --- | --- |
+| `feat/s3a-zero-axiom` (`9bde46ae1`): `proposals/m1b-mission-20261119/proofs/linked-refund/run_check.py` + clean-clone | 0; 0 | 1486 verified, 0 errors; 34-file audit == `gate/expected-audit.md`; 7 controls `N1..N4` exit 4 + `False0` caught |
+| `feat/v4-proof-closure` (`9c4b7149a`): `scripts/exit_v4_proof_closure.py --case all` + clean-clone `--case controls` | 0; 0 | 541 `.dat` + 39 canonical defs pinned, 4 `bool` axioms, `DISK_THM` only; 5 real manifest tamper controls exit 1; live 1-byte `.dat` tamper caught by `dat_guard` exit 1; `walk_sha1_chain.py` 541/541 exit 0 |
+| `feat/v1-second-extraction` (`aa887df43`): `scripts/exit_v1_second_extraction.py` + clean-clone | 0; 0 | 5/5 PASS; independent pure-Python Mach-O64 parser matches HOL4 slices + 27-insn `_cml_main`; 3 1-byte flip controls exit != 0 |
+| `feat/x5-v2-linux-static-elf` (`bb0733683`): `scripts/exit_x5_v2_linux_elf.py` in native `linux/arm64` Docker + clean-clone | 0; 0 | 8/8 PASS; static loader-free libc-free ELF (`5fd2b93a...`), 0 `PT_INTERP`/`PT_DYNAMIC`/`.got`/`.plt`, exact 3 `svc #0` (`63`/`64`/`94`), HOL4 slice match, 8 live vectors + 6 MB resource-stop exit 2, 5 planted ELF controls exit != 0 |
+| `feat/x4-x8-x10-hol` (`fbf2481e9`): `scripts/exit_x4_x8_x10_hol.py --case x4`, `--case x10`, `--case x8` | 0; 0; 0 | X4 all permitted slides (`neg-x4` exit 1), X10 64-bit `cml_exit` + `LE-0004` (`neg-x10` 32-bit `cbz w0` exit 1), X8 `forge_refundX8Glue` (`neg-x8` exit 1); 4 `bool` axioms, `DISK_THM` only, 0 `mk_thm` |
+| `feat/x15-x16-fail-closed-signer` (`635216d2c`): `scripts/exit_x15_x16.py` + clean-clone | 0; 0 | 28/28 PASS; `M1FailClosedCaller.dfy` 0 axioms (neg exit-0-only exit 4, `False0` caught); 58 prefixes + D0..D12 refused; `m1_minter.ts` consumes M1 binary, 8/8 negative controls refused |
+| `feat/u7-crash-recovery` (`72710485f`): `scripts/exit_u7_crash_recovery.py` + clean-clone | 0; 0 | 15/15 PASS; `StorageCrashContract.dfy` 0 axioms (neg ack-before-fsync exit 4, `False0` caught); 14 real `SIGKILL` points, 63 WAL + 11 ratchet torn tails, fault-fsync loss, 2 mutated `sink.rs` controls caught |
+| APEX-2 replay: `proposals/apex2-contract-link-20261119/check_link.py` | 0 | `pins: 17 files equal`, `11 verified, 0 errors`, `CHECK_LINK PASS` |
+| Hosted GitHub Actions replay (`.github/workflows/m1-e2e-replay.yml`), S1 YubiKey, E2/E4 ruleset apply, M4b `vfkit` | NOT RUN | Owner-gated / awaiting PR merge; `end_to_end=false` |
+
 ## Task V1 refund-log verifier: a Dafny-proved recheck over the silicon-sink WAL, with its final EXIT record — U929
 
 CURRENT none; M1-B open; Stage12 unauthorized; end_to_end=false.
